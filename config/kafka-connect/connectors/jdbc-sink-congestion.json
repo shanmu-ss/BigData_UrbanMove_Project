@@ -1,0 +1,25 @@
+{
+  "name": "jdbc-sink-congestion-snapshots",
+  "config": {
+    "connector.class": "io.confluent.connect.jdbc.JdbcSinkConnector",
+    "tasks.max": "1",
+    "topics": "urbanmove.traffic.events",
+    "connection.url": "jdbc:postgresql://postgres:5432/urbanmove_db",
+    "connection.user": "urbanmove",
+    "connection.password": "VanakamUrban@666",
+    "auto.create": "false",
+    "auto.evolve": "false",
+    "insert.mode": "insert",
+    "table.name.format": "congestion_snapshots",
+    "pk.mode": "none",
+    "fields.whitelist": "segment_id,timestamp,congestion_score,average_speed_kmh,vehicle_count,incident_detected",
+    "transforms": "castTimestamp",
+    "transforms.castTimestamp.type": "org.apache.kafka.connect.transforms.TimestampConverter$Value",
+    "transforms.castTimestamp.field": "timestamp",
+    "transforms.castTimestamp.target.type": "Timestamp",
+    "transforms.castTimestamp.format": "yyyy-MM-dd'T'HH:mm:ssXXX",
+    "errors.tolerance": "all",
+    "errors.deadletterqueue.topic.name": "urbanmove.dlq.traffic-events",
+    "errors.deadletterqueue.topic.replication.factor": "1"
+  }
+}

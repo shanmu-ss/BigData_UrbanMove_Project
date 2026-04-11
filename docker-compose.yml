@@ -1,0 +1,271 @@
+# ============================================================
+#  UrbanMove — Local Development Stack
+#  Phase 1: Kafka + Flink + Kafka Connect + PostgreSQL + Redis
+# ============================================================
+
+networks:
+  urbanmove-net:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  redis_data:
+  kafka_data:
+  grafana_data:
+  prometheus_data:
+  flink_checkpoints:
+
+services:
+
+  # ─────────────────────────────────────────────────────────
+  # KAFKA  (KRaft mode — official Apache image, no auth)
+  # ─────────────────────────────────────────────────────────
+  kafka:
+    image: apache/kafka:3.7.1
+    hostname: kafka
+    container_name: urbanmove-kafka
+    networks:
+      - urbanmove-net
+    ports:
+      - "9092:9092"
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_LISTENERS: PLAINTEXT://kafka:29092,CONTROLLER://kafka:9093,EXTERNAL://0.0.0.0:9092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,EXTERNAL://localhost:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: 'false'
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      CLUSTER_ID: 'MkU3OEVBNTcwNTJENDM2Qg=='
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list > /dev/null 2>&1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+
+  # ─────────────────────────────────────────────────────────
+  # KAFKA CONNECT  (custom image — apache/kafka base + JDBC)
+  # ─────────────────────────────────────────────────────────
+  kafka-connect:
+    build:
+      context: ./config/kafka-connect
+      dockerfile: Dockerfile
+    hostname: kafka-connect
+    container_name: urbanmove-kafka-connect
+    networks:
+      - urbanmove-net
+    ports:
+      - "8083:8083"
+    volumes:
+      - ./data/kafka-connect:/data/output
+    depends_on:
+      kafka:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:8083/connectors"]
+      interval: 20s
+      timeout: 10s
+      retries: 15
+      start_period: 90s
+
+  # ─────────────────────────────────────────────────────────
+  # KAFKA UI  — browse topics, consumers, connectors
+  # ─────────────────────────────────────────────────────────
+  kafka-ui:
+    image: ghcr.io/kafbat/kafka-ui:latest
+    container_name: urbanmove-kafka-ui
+    networks:
+      - urbanmove-net
+    ports:
+      - "8080:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME: urbanmove-local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
+      KAFKA_CLUSTERS_0_KAFKACONNECT_0_NAME: connect
+      KAFKA_CLUSTERS_0_KAFKACONNECT_0_ADDRESS: http://kafka-connect:8083
+    depends_on:
+      - kafka
+
+  # ─────────────────────────────────────────────────────────
+  # APACHE FLINK — JOB MANAGER
+  # ─────────────────────────────────────────────────────────
+  flink-jobmanager:
+    image: flink:1.18-scala_2.12-java11
+    hostname: flink-jobmanager
+    container_name: urbanmove-flink-jm
+    networks:
+      - urbanmove-net
+    ports:
+      - "8082:8081"     # Flink Web UI on localhost:8082
+    command: jobmanager
+    environment:
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: flink-jobmanager
+        jobmanager.memory.process.size: 1600m
+        taskmanager.memory.process.size: 1728m
+        taskmanager.numberOfTaskSlots: 4
+        parallelism.default: 2
+        state.backend: filesystem
+        state.checkpoints.dir: file:///opt/flink/checkpoints
+        state.savepoints.dir: file:///opt/flink/savepoints
+        execution.checkpointing.interval: 60000
+        execution.checkpointing.mode: EXACTLY_ONCE
+        execution.checkpointing.timeout: 120000
+    volumes:
+      - flink_checkpoints:/opt/flink/checkpoints
+      - ./flink-jobs:/opt/flink/jobs
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:8081/overview"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+
+  # ─────────────────────────────────────────────────────────
+  # APACHE FLINK — TASK MANAGER
+  # ─────────────────────────────────────────────────────────
+  flink-taskmanager:
+    image: flink:1.18-scala_2.12-java11
+    hostname: flink-taskmanager
+    container_name: urbanmove-flink-tm
+    networks:
+      - urbanmove-net
+    command: taskmanager
+    environment:
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: flink-jobmanager
+        taskmanager.memory.process.size: 1728m
+        taskmanager.numberOfTaskSlots: 4
+        parallelism.default: 2
+        state.backend: filesystem
+        state.checkpoints.dir: file:///opt/flink/checkpoints
+    volumes:
+      - flink_checkpoints:/opt/flink/checkpoints
+    depends_on:
+      flink-jobmanager:
+        condition: service_healthy
+
+  # ─────────────────────────────────────────────────────────
+  # POSTGRESQL 15  (replaces Aurora locally)
+  # ─────────────────────────────────────────────────────────
+  postgres:
+    image: postgres:15-alpine
+    hostname: postgres
+    container_name: urbanmove-postgres
+    networks:
+      - urbanmove-net
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-urbanmove}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-urbanmove_secret}
+      POSTGRES_DB: ${POSTGRES_DB:-urbanmove_db}
+      PGDATA: /var/lib/postgresql/data/pgdata
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./init/postgres:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-urbanmove} -d ${POSTGRES_DB:-urbanmove_db}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  # ─────────────────────────────────────────────────────────
+  # REDIS 7  (replaces ElastiCache locally)
+  # ─────────────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    hostname: redis
+    container_name: urbanmove-redis
+    networks:
+      - urbanmove-net
+    ports:
+      - "6379:6379"
+    command: >
+      redis-server
+      --appendonly yes
+      --requirepass ${REDIS_PASSWORD:-urbanmove_redis}
+      --maxmemory 256mb
+      --maxmemory-policy allkeys-lru
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD:-urbanmove_redis}", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # ─────────────────────────────────────────────────────────
+  # PROMETHEUS
+  # ─────────────────────────────────────────────────────────
+  prometheus:
+    image: prom/prometheus:latest
+    hostname: prometheus
+    container_name: urbanmove-prometheus
+    networks:
+      - urbanmove-net
+    ports:
+      - "9090:9090"
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--storage.tsdb.retention.time=7d'
+      - '--web.enable-lifecycle'
+    volumes:
+      - ./config/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+
+  # ─────────────────────────────────────────────────────────
+  # GRAFANA
+  # ─────────────────────────────────────────────────────────
+  grafana:
+    image: grafana/grafana:latest
+    hostname: grafana
+    container_name: urbanmove-grafana
+    networks:
+      - urbanmove-net
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-urbanmove_grafana}
+      GF_USERS_ALLOW_SIGN_UP: 'false'
+      GF_INSTALL_PLUGINS: grafana-worldmap-panel,grafana-clock-panel
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./config/grafana/provisioning:/etc/grafana/provisioning:ro
+    depends_on:
+      - prometheus
+
+  # ─────────────────────────────────────────────────────────
+  # VEHICLE SIMULATOR  (Python producer → Kafka)
+  # ─────────────────────────────────────────────────────────
+  simulator:
+    build:
+      context: ./simulator
+      dockerfile: Dockerfile
+    container_name: urbanmove-simulator
+    networks:
+      - urbanmove-net
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      VEHICLES_COUNT: ${VEHICLES_COUNT:-50}
+      EVENTS_PER_SECOND: ${EVENTS_PER_SECOND:-10}
+      CITY_LAT: ${CITY_LAT:-40.7128}
+      CITY_LON: ${CITY_LON:--74.0060}
+    depends_on:
+      kafka:
+        condition: service_healthy
+    restart: unless-stopped
