@@ -41,6 +41,41 @@ VEHICLE_TYPES  = ["bus", "taxi", "bike", "scooter", "tram"]
 ROAD_SEGMENTS  = [f"SEG-{i:04d}" for i in range(1, 201)]
 STATUSES       = ["active", "idle", "stopped", "maintenance"]
 
+# ── Kafka Connect schema envelopes (required by JDBC Sink) ───────────────────
+TELEMETRY_SCHEMA = {
+    "type": "struct",
+    "name": "vehicle_telemetry",
+    "optional": False,
+    "fields": [
+        {"field": "vehicle_id",      "type": "string",  "optional": False},
+        {"field": "vehicle_type",    "type": "string",  "optional": True},
+        {"field": "timestamp",       "type": "string",  "optional": False},
+        {"field": "latitude",        "type": "double",  "optional": True},
+        {"field": "longitude",       "type": "double",  "optional": True},
+        {"field": "speed_kmh",       "type": "double",  "optional": True},
+        {"field": "heading_degrees", "type": "double",  "optional": True},
+        {"field": "road_segment_id", "type": "string",  "optional": True},
+        {"field": "status",          "type": "string",  "optional": True},
+        {"field": "passenger_count", "type": "int32",   "optional": True},
+        {"field": "battery_level",   "type": "double",  "optional": True},
+        {"field": "engine_temp_c",   "type": "double",  "optional": True},
+    ],
+}
+
+TRAFFIC_SCHEMA = {
+    "type": "struct",
+    "name": "traffic_event",
+    "optional": False,
+    "fields": [
+        {"field": "segment_id",        "type": "string",  "optional": False},
+        {"field": "timestamp",         "type": "string",  "optional": False},
+        {"field": "congestion_score",  "type": "double",  "optional": True},
+        {"field": "average_speed_kmh", "type": "double",  "optional": True},
+        {"field": "vehicle_count",     "type": "int32",   "optional": True},
+        {"field": "incident_detected", "type": "boolean", "optional": True},
+    ],
+}
+
 
 # ── Kafka Producer ────────────────────────────────────────────────────────────
 def build_producer(retries: int = 20) -> KafkaProducer:
@@ -175,11 +210,11 @@ def main():
             vehicle = vehicles[tick % len(vehicles)]
             vehicle.move()
 
-            # Always publish telemetry
+            # Always publish telemetry (wrapped in Kafka Connect schema envelope)
             producer.send(
                 VEHICLE_TOPIC,
                 key=vehicle.vehicle_id,
-                value=vehicle.telemetry_event(),
+                value={"schema": TELEMETRY_SCHEMA, "payload": vehicle.telemetry_event()},
             )
             published += 1
 
@@ -188,7 +223,7 @@ def main():
                 producer.send(
                     TRAFFIC_TOPIC,
                     key=vehicle.road_segment,
-                    value=vehicle.traffic_event(),
+                    value={"schema": TRAFFIC_SCHEMA, "payload": vehicle.traffic_event()},
                 )
                 published += 1
 

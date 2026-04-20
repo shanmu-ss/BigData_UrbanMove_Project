@@ -13,13 +13,14 @@
     "table.name.format": "congestion_snapshots",
     "pk.mode": "none",
     "fields.whitelist": "segment_id,timestamp,congestion_score,average_speed_kmh,vehicle_count,incident_detected",
-    "transforms": "castTimestamp",
-    "transforms.castTimestamp.type": "org.apache.kafka.connect.transforms.TimestampConverter$Value",
-    "transforms.castTimestamp.field": "timestamp",
-    "transforms.castTimestamp.target.type": "Timestamp",
-    "transforms.castTimestamp.format": "yyyy-MM-dd'T'HH:mm:ssXXX",
+    "key.converter": "org.apache.kafka.connect.storage.StringConverter",
+    "value.converter": "org.apache.kafka.connect.json.JsonConverter",
+    "value.converter.schemas.enable": "true",
     "errors.tolerance": "all",
+    "errors.log.enable": "true",
+    "errors.log.include.messages": "true",
     "errors.deadletterqueue.topic.name": "urbanmove.dlq.traffic-events",
-    "errors.deadletterqueue.topic.replication.factor": "1"
+    "errors.deadletterqueue.topic.replication.factor": "1",
+    "errors.deadletterqueue.context.headers.enable": "true"
   }
 }
