@@ -57,10 +57,13 @@ CREATE TABLE IF NOT EXISTS trips (
 
 -- ── Vehicle Telemetry Events ──────────────────────────────────────────────────
 -- Receives data from Kafka Connect JDBC Sink (recent events only — partitioned)
+-- timestamp stored as TEXT so the JDBC sink connector (schemaless JSON)
+-- can write the ISO-8601 string directly via setString().
+-- Cast to TIMESTAMPTZ in views / queries using ::TIMESTAMPTZ.
 CREATE TABLE IF NOT EXISTS vehicle_events (
-    id               BIGSERIAL    PRIMARY KEY,
+    id               BIGSERIAL    NOT NULL,
     vehicle_id       VARCHAR(20)  NOT NULL,
-    timestamp        TIMESTAMPTZ  NOT NULL,
+    timestamp        TEXT         NOT NULL,
     latitude         DECIMAL(10,6),
     longitude        DECIMAL(10,6),
     speed_kmh        DECIMAL(6,2),
@@ -71,19 +74,15 @@ CREATE TABLE IF NOT EXISTS vehicle_events (
     battery_level    DECIMAL(5,1),
     engine_temp_c    DECIMAL(5,1),
     ingested_at      TIMESTAMPTZ  NOT NULL DEFAULT NOW()
-) PARTITION BY RANGE (timestamp);
-
--- Create partitions for current and next month
-CREATE TABLE IF NOT EXISTS vehicle_events_default
-    PARTITION OF vehicle_events DEFAULT;
+);
 
 -- ── Congestion Snapshots ──────────────────────────────────────────────────────
 -- Receives data from Kafka Connect JDBC Sink
 CREATE TABLE IF NOT EXISTS congestion_snapshots (
     id                BIGSERIAL    PRIMARY KEY,
     segment_id        VARCHAR(20)  NOT NULL,
-    timestamp         TIMESTAMPTZ  NOT NULL,
-    congestion_score  DECIMAL(4,3) CHECK (congestion_score BETWEEN 0 AND 1),
+    timestamp         TEXT         NOT NULL,
+    congestion_score  DECIMAL(4,3),
     average_speed_kmh DECIMAL(6,2),
     vehicle_count     INTEGER,
     incident_detected BOOLEAN      NOT NULL DEFAULT FALSE,
@@ -165,19 +164,19 @@ SELECT DISTINCT ON (vehicle_id)
     speed_kmh,
     road_segment_id,
     status,
-    timestamp
+    timestamp::TIMESTAMPTZ AS timestamp
 FROM vehicle_events
 ORDER BY vehicle_id, timestamp DESC;
 
 CREATE OR REPLACE VIEW vw_congestion_hotspots AS
 SELECT
     segment_id,
-    AVG(congestion_score)  AS avg_score,
-    MAX(congestion_score)  AS max_score,
-    COUNT(*)               AS sample_count,
-    MAX(timestamp)         AS last_seen
+    AVG(congestion_score)              AS avg_score,
+    MAX(congestion_score)              AS max_score,
+    COUNT(*)                           AS sample_count,
+    MAX(timestamp::TIMESTAMPTZ)        AS last_seen
 FROM congestion_snapshots
-WHERE timestamp > NOW() - INTERVAL '30 minutes'
+WHERE timestamp::TIMESTAMPTZ > NOW() - INTERVAL '30 minutes'
 GROUP BY segment_id
 HAVING AVG(congestion_score) > 0.5
 ORDER BY avg_score DESC;
