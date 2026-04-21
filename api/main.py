@@ -2,9 +2,12 @@
 UrbanMove — REST API (Phase 2)
 
 FastAPI service exposing PostgreSQL and Redis data via HTTP.
+Auto-initialises the database schema on first startup.
 """
 import json
+import logging
 import os
+import time
 from contextlib import contextmanager
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import JSONResponse
@@ -12,17 +15,51 @@ import psycopg2
 import psycopg2.extras
 import redis
 
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+logger = logging.getLogger("urbanmove.api")
+
 DB_HOST         = os.getenv("POSTGRES_HOST", "postgres")
 DB_PORT         = int(os.getenv("POSTGRES_PORT", "5432"))
 DB_USER         = os.getenv("POSTGRES_USER", "urbanmove")
-DB_PASS         = os.getenv("POSTGRES_PASSWORD", "VanakamUrban@666")
+DB_PASS         = os.getenv("POSTGRES_PASSWORD", "urbanmove")
 DB_NAME         = os.getenv("POSTGRES_DB", "urbanmove_db")
 REDIS_HOST      = os.getenv("REDIS_HOST", "redis")
 REDIS_PORT      = int(os.getenv("REDIS_PORT", "6379"))
-REDIS_PASSWORD  = os.getenv("REDIS_PASSWORD", "VanakamUrban@666")
+REDIS_PASSWORD  = os.getenv("REDIS_PASSWORD") or None  # None = no auth (VPC-secured Redis)
+
+INIT_SQL_PATH = os.path.join(os.path.dirname(__file__), "init_db.sql")
 
 app = FastAPI(title="UrbanMove API", version="1.0",
               description="Smart Mobility Platform - Phase 2")
+
+
+def _init_db_with_retry(max_retries: int = 10, delay: int = 5):
+    """Run init SQL on startup; retry until RDS is reachable."""
+    if not os.path.exists(INIT_SQL_PATH):
+        logger.warning("No init_db.sql found — skipping schema init")
+        return
+    sql = open(INIT_SQL_PATH).read()
+    for attempt in range(1, max_retries + 1):
+        try:
+            conn = psycopg2.connect(host=DB_HOST, port=DB_PORT, user=DB_USER,
+                                    password=DB_PASS, dbname=DB_NAME,
+                                    connect_timeout=10)
+            conn.autocommit = True
+            with conn.cursor() as cur:
+                cur.execute(sql)
+            conn.close()
+            logger.info("Database schema initialised successfully")
+            return
+        except Exception as exc:
+            logger.warning("DB init attempt %d/%d failed: %s", attempt, max_retries, exc)
+            if attempt < max_retries:
+                time.sleep(delay)
+    logger.error("Could not initialise database after %d attempts", max_retries)
+
+
+@app.on_event("startup")
+def startup_event():
+    _init_db_with_retry()
 
 
 @contextmanager
