@@ -4,11 +4,13 @@
 #  Steps:
 #    1.  terraform init / plan / apply
 #    2.  Build + push Docker images to ECR
-#    3.  Create Kafka topics on MSK
-#    4.  Initialize RDS schema (run 01_init.sql)
-#    5.  Wait for ECS services to stabilize
-#    6.  Register Kafka Connect connectors
-#    7.  Submit Flink SQL job
+#    3.  Wait for the Kafka ECS service to be ready
+#          (topics are auto-created by the broker startup script;
+#           no external kafka-topics.sh call needed or possible)
+#    4.  Wait for ECS services to stabilize (kafka first, then the rest)
+#    5.  Verify RDS schema (API container runs init_db.sql on startup)
+#    6.  Verify Kafka Connect connectors (auto-registered by entrypoint)
+#    7.  Verify Flink SQL job is RUNNING (auto-submitted by entrypoint)
 #    8.  Smoke-test the API
 #
 #  Usage:
@@ -137,19 +139,19 @@ Write-Host "  Reading Terraform outputs..." -ForegroundColor Gray
 Set-Location $TfDir
 $tf = terraform output -json | ConvertFrom-Json
 
-$AlbDns      = $tf.alb_dns_name.value
-$EcsCluster  = $tf.ecs_cluster_name.value
-$MskBrokers  = $tf.msk_bootstrap_brokers_plaintext.value
-$RdsHost     = $tf.rds_host.value
-$RdsDb       = $tf.rds_db_name.value
-$RdsUser     = $tf.rds_username.value
-$DbSecretArn = $tf.db_secret_arn.value
-$NamePrefix  = $EcsCluster -replace "-cluster$", ""
+$AlbDns          = $tf.alb_dns_name.value
+$EcsCluster      = $tf.ecs_cluster_name.value
+$KafkaBootstrap  = $tf.kafka_bootstrap_brokers.value   # "kafka:9092" — ECS Service Connect
+$RdsHost         = $tf.rds_host.value
+$RdsDb           = $tf.rds_db_name.value
+$RdsUser         = $tf.rds_username.value
+$DbSecretArn     = $tf.db_secret_arn.value
+$NamePrefix      = $EcsCluster -replace "-cluster$", ""
 
-Write-Host "  ALB      : http://$AlbDns" -ForegroundColor Green
-Write-Host "  Cluster  : $EcsCluster" -ForegroundColor Green
-Write-Host "  MSK      : $MskBrokers" -ForegroundColor Green
-Write-Host "  RDS      : $RdsHost / $RdsDb" -ForegroundColor Green
+Write-Host "  ALB       : http://$AlbDns" -ForegroundColor Green
+Write-Host "  Cluster   : $EcsCluster" -ForegroundColor Green
+Write-Host "  Kafka     : $KafkaBootstrap (ECS Service Connect — intra-cluster only)" -ForegroundColor Green
+Write-Host "  RDS       : $RdsHost / $RdsDb" -ForegroundColor Green
 
 Set-Location $ProjectRoot
 
@@ -164,86 +166,72 @@ if ($LASTEXITCODE -ne 0) {
     exit 1
 }
 
-# --- Step 3: Create Kafka topics on MSK ---
-Write-Step 3 "Create Kafka topics on MSK"
+# --- Step 3: Wait for Kafka ECS service to be ready ---
+# Kafka is deployed as a self-hosted ECS Fargate service (KRaft mode, single broker).
+# It is NOT Amazon MSK — there is no external kafka-topics.sh call needed or possible:
+#   • kafka:9092 is resolved only via ECS Service Connect inside the cluster VPC.
+#   • All 7 required topics are auto-created by kafka-start.sh on broker first boot
+#     via the KAFKA_CREATE_TOPICS environment variable:
+#       urbanmove.vehicle.telemetry  (3 partitions, replication=1)
+#       urbanmove.traffic.events     (3 partitions, replication=1)
+#       urbanmove.alerts             (3 partitions, replication=1)
+#       urbanmove.congestion         (3 partitions, replication=1)
+#       _connect-configs             (1 partition,  cleanup.policy=compact)
+#       _connect-offsets             (25 partitions, cleanup.policy=compact)
+#       _connect-status              (5 partitions,  cleanup.policy=compact)
+# This step simply confirms the Kafka service stabilises before other services start.
+Write-Step 3 "Wait for Kafka ECS service to be ready (topics auto-created by broker)"
 
-$Topics = @(
-    @{ Name = "urbanmove.vehicle.telemetry";        Partitions = 6;  Replication = 2 },
-    @{ Name = "urbanmove.traffic.congestion";       Partitions = 3;  Replication = 2 },
-    @{ Name = "urbanmove.alerts";                   Partitions = 3;  Replication = 2 },
-    @{ Name = "urbanmove.flink.segment_aggregates"; Partitions = 3;  Replication = 2 },
-    @{ Name = "_connect-configs";                   Partitions = 1;  Replication = 2 },
-    @{ Name = "_connect-offsets";                   Partitions = 25; Replication = 2 },
-    @{ Name = "_connect-status";                    Partitions = 5;  Replication = 2 }
-)
-
-$kafkaTopics = Get-Command "kafka-topics.sh" -ErrorAction SilentlyContinue
-if (-not $kafkaTopics) {
-    Write-Host "  kafka-topics.sh not found locally - topics must be created from within the VPC." -ForegroundColor Yellow
-    Write-Host "  Use the AWS console or a bastion host with Kafka client tools." -ForegroundColor Yellow
-    Write-Host "  Topics to create:" -ForegroundColor Yellow
-    foreach ($t in $Topics) {
-        Write-Host "    $($t.Name)  partitions=$($t.Partitions)  replication=$($t.Replication)" -ForegroundColor Gray
-    }
+$kafkaSvcName = "${NamePrefix}-kafka"
+$kafkaStable  = Wait-EcsService -Cluster $EcsCluster -Service $kafkaSvcName -TimeoutSec 300
+if (-not $kafkaStable) {
+    Write-Host "  WARNING: Kafka service did not stabilize — downstream services may fail to start." -ForegroundColor Yellow
+    Write-Host "  Check logs: aws logs tail /urbanmove/$($NamePrefix -replace '.*-','')/kafka --follow" -ForegroundColor Gray
 } else {
-    foreach ($topic in $Topics) {
-        Write-Host "  Creating topic: $($topic.Name)" -ForegroundColor Gray
+    Write-Host "  Kafka service is stable. Topics will have been created by the broker startup script." -ForegroundColor Green
 
-        $existingTopics = kafka-topics.sh --bootstrap-server $MskBrokers --list 2>&1
-        $alreadyExists  = $existingTopics | Select-String -Pattern "^$([regex]::Escape($topic.Name))$"
-
-        if ($alreadyExists) {
-            Write-Host "    Already exists, skipping" -ForegroundColor Gray
-        } else {
-            kafka-topics.sh `
-                --bootstrap-server $MskBrokers `
-                --create `
-                --topic $topic.Name `
-                --partitions $topic.Partitions `
-                --replication-factor $topic.Replication `
-                --if-not-exists
-
-            if ($LASTEXITCODE -eq 0) {
-                Write-Host "    Created OK" -ForegroundColor Green
-            } else {
-                Write-Host "    WARNING: topic creation returned non-zero (may already exist)" -ForegroundColor Yellow
-            }
-        }
-    }
+    # Give the broker 10 extra seconds after stabilisation so the KRaft controller
+    # completes its epoch transition before Kafka Connect tries to use it.
+    Write-Host "  Waiting 10s for KRaft controller epoch transition..." -ForegroundColor Gray
+    Start-Sleep -Seconds 10
 }
 
-# --- Step 4: Initialize RDS schema ---
-Write-Step 4 "Initialize RDS PostgreSQL schema"
+# --- Step 4: RDS schema note ---
+# The API container runs api/init_db.sql automatically on every startup via
+# _init_db_with_retry() in main.py (CREATE TABLE IF NOT EXISTS — fully idempotent).
+# No separate psql step is required. This step retrieves the DB password for use
+# in Step 6 (connector registration fallback) and prints a manual-run hint.
+Write-Step 4 "Retrieve DB credentials (schema auto-initialised by API on startup)"
 
 $DbPassword = ""
 try {
     $secretVal  = aws secretsmanager get-secret-value --secret-id $DbSecretArn --query SecretString --output text
     $DbPassword = ($secretVal | ConvertFrom-Json).password
+    Write-Host "  DB credentials retrieved from Secrets Manager OK" -ForegroundColor Green
 } catch {
     Write-Host "  WARNING: Could not retrieve DB password from Secrets Manager" -ForegroundColor Yellow
 }
 
-$SqlFile = "$ProjectRoot\init\postgres\01_init.sql"
-
-if ($psqlFound -and $DbPassword -and (Test-Path $SqlFile)) {
-    $env:PGPASSWORD = $DbPassword
-    Write-Host "  Running $SqlFile against $RdsHost..." -ForegroundColor Gray
-    psql -h $RdsHost -U $RdsUser -d $RdsDb -f $SqlFile
-    if ($LASTEXITCODE -ne 0) {
-        Write-Host "  WARNING: psql returned non-zero (schema may already exist)" -ForegroundColor Yellow
-    } else {
-        Write-Host "  Schema initialized OK" -ForegroundColor Green
-    }
-    Remove-Item Env:\PGPASSWORD -ErrorAction SilentlyContinue
-} else {
-    Write-Host "  SKIPPED: psql=$(if($psqlFound){'found'}else{'missing'})  sqlfile=$(if(Test-Path $SqlFile){'found'}else{'missing'})  password=$(if($DbPassword){'retrieved'}else{'missing'})" -ForegroundColor Yellow
-    Write-Host "  Run manually: psql -h $RdsHost -U $RdsUser -d $RdsDb -f init\postgres\01_init.sql" -ForegroundColor Gray
+# Manual schema init (only needed if API fails to start before schema exists):
+$SqlFile = "$ProjectRoot\api\init_db.sql"
+if (Test-Path $SqlFile) {
+    Write-Host "  Manual init (if needed): psql -h $RdsHost -U $RdsUser -d $RdsDb -f api\init_db.sql" -ForegroundColor Gray
 }
+Write-Host "  Schema will be initialised automatically by the API container on first startup." -ForegroundColor Gray
 
-# --- Step 5: Wait for ECS services to stabilize ---
-Write-Step 5 "Wait for ECS services to stabilize"
+# --- Step 5: Wait for all ECS services to stabilize ---
+# NOTE: kafka is already waited in Step 3. The remaining services are listed in
+# dependency order. flink-tm is last because it connects to flink-jm after startup.
+Write-Step 5 "Wait for remaining ECS services to stabilize"
 
-$ServicesToWait = @("api", "simulator", "alerts-processor", "kafka-connect", "flink-jm", "flink-tm")
+$ServicesToWait = @(
+    "kafka-connect",   # depends on kafka
+    "alerts-processor",# depends on kafka + redis
+    "api",             # depends on rds + redis
+    "simulator",       # depends on kafka
+    "flink-jm",        # depends on kafka
+    "flink-tm"         # depends on flink-jm (connects via Service Connect)
+)
 $AllStable = $true
 
 foreach ($svc in $ServicesToWait) {
@@ -259,8 +247,17 @@ if (-not $AllStable) {
     Write-Host "WARNING: Some services did not stabilize - continuing anyway" -ForegroundColor Yellow
 }
 
-# --- Step 6: Register Kafka Connect connectors ---
-Write-Step 6 "Register Kafka Connect connectors"
+# --- Step 6: Verify Kafka Connect connectors ---
+# The kafka-connect container's docker-entrypoint.sh auto-registers all 3 JDBC Sink
+# connectors on startup (with retry). This step verifies they are RUNNING and acts
+# as a fallback manual registration path if the entrypoint registration failed.
+#
+# Connectors auto-registered by entrypoint:
+#   jdbc-sink-vehicle-events  — urbanmove.vehicle.telemetry → vehicle_events
+#   jdbc-sink-alerts          — urbanmove.alerts            → alerts
+#   jdbc-sink-congestion      — urbanmove.traffic.events    → congestion_snapshots
+#                               (NOT urbanmove.congestion which is Flink's output topic)
+Write-Step 6 "Verify Kafka Connect connectors (auto-registered by entrypoint)"
 
 $connectTaskArns = (aws ecs list-tasks `
     --cluster $EcsCluster `
@@ -293,47 +290,56 @@ if ($connectTaskArns -eq "None" -or $connectTaskArns -eq "" -or $LASTEXITCODE -n
                 $connectReady = $true
                 break
             }
-        } catch {
-            # not ready yet
-        }
+        } catch { <# not ready yet #> }
         Write-Host "    Waiting for Connect REST API..." -ForegroundColor Gray
         Start-Sleep -Seconds 10
     }
 
     if (-not $connectReady) {
-        Write-Host "  WARNING: Connect API not ready. Register connectors manually." -ForegroundColor Yellow
+        Write-Host "  WARNING: Connect API not ready. Connectors may still be starting." -ForegroundColor Yellow
     } else {
-        $ConnectorFiles = Get-ChildItem "$ProjectRoot\config\kafka-connect\connectors\*.json"
-        foreach ($cf in $ConnectorFiles) {
-            Write-Host "  Registering $($cf.Name) ..." -ForegroundColor Gray
-            $body = Get-Content $cf.FullName -Raw
-
-            # Inject RDS password from Secrets Manager
-            if ($DbPassword) {
-                $body = $body -replace "VanakamUrban@666", $DbPassword
-            }
-
+        # Check status of each expected connector
+        $ExpectedConnectors = @("jdbc-sink-vehicle-events", "jdbc-sink-alerts", "jdbc-sink-congestion")
+        foreach ($cn in $ExpectedConnectors) {
             try {
-                $resp = Invoke-RestMethod -Uri "$ConnectUrl/connectors" `
-                    -Method POST `
-                    -ContentType "application/json" `
-                    -Body $body `
-                    -ErrorAction Stop
-
-                if ($resp.name) {
-                    Write-Host "    Registered: $($resp.name)" -ForegroundColor Green
-                } else {
-                    Write-Host "    WARNING: Could not register $($cf.Name)" -ForegroundColor Yellow
-                }
+                $status = Invoke-RestMethod -Uri "$ConnectUrl/connectors/$cn/status" -ErrorAction Stop
+                $state  = $status.connector.state
+                $color  = if ($state -eq "RUNNING") { "Green" } else { "Yellow" }
+                Write-Host "  [$state] $cn" -ForegroundColor $color
             } catch {
-                Write-Host "    WARNING: Failed to register $($cf.Name): $_" -ForegroundColor Yellow
+                # Connector not yet registered — the entrypoint may still be in its 90s
+                # coordinator-election wait. Register it now as a fallback.
+                Write-Host "  [MISSING] $cn — attempting manual registration as fallback..." -ForegroundColor Yellow
+                $cfPath = "$ProjectRoot\config\kafka-connect\connectors\$cn.json"
+                if (Test-Path $cfPath) {
+                    $body = Get-Content $cfPath -Raw
+                    # Substitute ${POSTGRES_PASSWORD} placeholder with the actual secret value
+                    if ($DbPassword) {
+                        $body = $body -replace '\$\{POSTGRES_PASSWORD\}', $DbPassword
+                    }
+                    try {
+                        $reg = Invoke-RestMethod -Uri "$ConnectUrl/connectors" -Method POST `
+                                -ContentType "application/json" -Body $body -ErrorAction Stop
+                        Write-Host "    Registered: $($reg.name)" -ForegroundColor Green
+                    } catch {
+                        Write-Host "    WARNING: Fallback registration failed: $_" -ForegroundColor Yellow
+                    }
+                } else {
+                    Write-Host "    WARNING: Connector config file not found: $cfPath" -ForegroundColor Yellow
+                }
             }
         }
     }
 }
 
-# --- Step 7: Submit Flink SQL job ---
-Write-Step 7 "Submit Flink SQL job"
+# --- Step 7: Verify Flink SQL job is RUNNING ---
+# The flink-jm container's flink-entrypoint.sh automatically:
+#   1. Starts the JobManager
+#   2. Waits for the TaskManager to register
+#   3. Submits /opt/flink/sql/segment_aggregation.sql via sql-client.sh
+# No manual ECS Exec submission is needed or safe (it would cause a duplicate submission).
+# This step verifies the job reached RUNNING state via the Flink REST API.
+Write-Step 7 "Verify Flink SQL job is RUNNING (auto-submitted by entrypoint)"
 
 $flinkTaskArns = (aws ecs list-tasks `
     --cluster $EcsCluster `
@@ -343,21 +349,52 @@ $flinkTaskArns = (aws ecs list-tasks `
     --output text 2>&1).Trim()
 
 if ($flinkTaskArns -eq "None" -or $flinkTaskArns -eq "" -or $LASTEXITCODE -ne 0) {
-    Write-Host "  WARNING: No running flink-jm tasks. Skipping Flink job submission." -ForegroundColor Yellow
+    Write-Host "  WARNING: No running flink-jm tasks." -ForegroundColor Yellow
 } else {
-    Write-Host "  Submitting Flink SQL job via ECS Exec..." -ForegroundColor Gray
+    $flinkTask = aws ecs describe-tasks --cluster $EcsCluster --tasks $flinkTaskArns | ConvertFrom-Json
+    $FlinkIp   = $flinkTask.tasks[0].attachments[0].details |
+                   Where-Object { $_.name -eq "privateIPv4Address" } |
+                   Select-Object -ExpandProperty value
+    $FlinkUrl  = "http://${FlinkIp}:8081"
+    Write-Host "  Flink JM REST API: $FlinkUrl" -ForegroundColor Gray
 
-    aws ecs execute-command `
-        --cluster $EcsCluster `
-        --task $flinkTaskArns `
-        --container flink-jm `
-        --interactive `
-        --command "/opt/flink/bin/sql-client.sh -f /opt/flink/jobs/segment_aggregation.sql"
+    # Wait for the JM REST API to be up
+    $deadline  = (Get-Date).AddSeconds(180)
+    $flinkUp   = $false
+    while ((Get-Date) -lt $deadline) {
+        try {
+            $ov = Invoke-RestMethod -Uri "$FlinkUrl/overview" -TimeoutSec 5 -ErrorAction Stop
+            $flinkUp = $true
+            Write-Host "  Flink JM ready — slots: $($ov.slots-available)/$($ov.slots-total)" -ForegroundColor Green
+            break
+        } catch { <# not ready yet #> }
+        Write-Host "    Waiting for Flink JM REST API..." -ForegroundColor Gray
+        Start-Sleep -Seconds 10
+    }
 
-    if ($LASTEXITCODE -eq 0) {
-        Write-Host "  Flink job submitted OK" -ForegroundColor Green
+    if ($flinkUp) {
+        # Poll for a RUNNING job (entrypoint submits ~30-120s after JM REST is ready)
+        $jobDeadline = (Get-Date).AddSeconds(180)
+        $jobRunning  = $false
+        while ((Get-Date) -lt $jobDeadline) {
+            try {
+                $jobs    = Invoke-RestMethod -Uri "$FlinkUrl/jobs" -TimeoutSec 5 -ErrorAction Stop
+                $running = $jobs.jobs | Where-Object { $_.status -eq "RUNNING" }
+                if ($running) {
+                    Write-Host "  [RUNNING] Flink job: $($running[0].id)" -ForegroundColor Green
+                    $jobRunning = $true
+                    break
+                }
+            } catch { <# ignore #> }
+            Write-Host "    Waiting for Flink job to reach RUNNING state..." -ForegroundColor Gray
+            Start-Sleep -Seconds 15
+        }
+        if (-not $jobRunning) {
+            Write-Host "  WARNING: No Flink job in RUNNING state after 3 minutes." -ForegroundColor Yellow
+            Write-Host "  Check JM logs: aws logs tail /urbanmove/prod/ecs/flink-jm --follow" -ForegroundColor Gray
+        }
     } else {
-        Write-Host "  WARNING: Flink job submission may have failed. Check ECS Exec output." -ForegroundColor Yellow
+        Write-Host "  WARNING: Flink JM REST API did not respond. Check ECS logs." -ForegroundColor Yellow
     }
 }
 
