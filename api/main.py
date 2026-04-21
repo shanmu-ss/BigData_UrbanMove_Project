@@ -5,8 +5,9 @@ FastAPI service exposing PostgreSQL and Redis data via HTTP.
 Auto-initialises the database schema on first startup.
 
 Authentication: AWS Cognito JWT (Bearer token)
-  - Public endpoints: /health, /fleet/live, /congestion/hotspots
-  - passenger+:       /fleet/vehicle/{id}, /route/recommend
+  - Public endpoints: /health  (liveness probe only)
+  - passenger+:       /fleet/live, /fleet/vehicle/{id},
+                      /congestion/hotspots, /route/recommend
   - driver+:          /fleet/history/{id}
   - operator+:        /congestion/segment/{id}, /stats/overview,
                       /alerts/recent, /alerts/summary
@@ -189,10 +190,10 @@ def stats_overview(user=Depends(require_role("operator"))):
 @app.get(
     "/fleet/live",
     summary="All live vehicles",
-    description="**Public.** Returns all vehicles currently in the Redis live cache.",
+    description="Requires **passenger** role or above. Returns all vehicles currently in the Redis live cache.",
     tags=["Fleet"],
 )
-def fleet_live(limit: int = Query(100, ge=1, le=500)):
+def fleet_live(limit: int = Query(100, ge=1, le=500), user=Depends(require_role("passenger"))):
     r = rds()
     keys = r.keys("fleet:live:*")[:limit]
     vehicles = []
@@ -245,10 +246,10 @@ def vehicle_history(
 @app.get(
     "/congestion/hotspots",
     summary="High-congestion road segments",
-    description="**Public.** Returns segments with avg congestion score > 0.5.",
+    description="Requires **passenger** role or above. Returns segments with avg congestion score > 0.5.",
     tags=["Congestion"],
 )
-def congestion_hotspots():
+def congestion_hotspots(user=Depends(require_role("passenger"))):
     with pg_conn() as c:
         cur = c.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
         cur.execute("SELECT * FROM vw_congestion_hotspots LIMIT 50")
