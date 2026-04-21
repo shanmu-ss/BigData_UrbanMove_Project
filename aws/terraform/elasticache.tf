@@ -39,11 +39,15 @@ resource "aws_elasticache_replication_group" "redis" {
   at_rest_encryption_enabled = true
   transit_encryption_enabled = false
 
+  # ── Disaster Recovery ──────────────────────────────────────────────────────
+  # Keep 5 daily Redis snapshots (RDB files stored by ElastiCache)
+  snapshot_retention_limit = 5
+  snapshot_window          = "03:00-04:00"    # snapshot at 3 AM UTC, before RDS backup
+
+  # Single-shard for now (free-tier); set num_cache_clusters=2 +
+  # automatic_failover_enabled=true for production HA
   automatic_failover_enabled = false
   multi_az_enabled           = false
-
-  snapshot_retention_limit = 0
-  snapshot_window          = "05:00-06:00"
 
   log_delivery_configuration {
     destination      = aws_cloudwatch_log_group.redis.name

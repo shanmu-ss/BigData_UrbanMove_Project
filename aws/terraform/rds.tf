@@ -46,16 +46,25 @@ resource "aws_db_instance" "postgres" {
   vpc_security_group_ids = [aws_security_group.rds.id]
   parameter_group_name   = aws_db_parameter_group.postgres.name
 
-  backup_retention_period = 0              # 0 = disabled; free-tier accounts require 0
-  maintenance_window      = "Mon:04:00-Mon:05:00"
+  # ── Disaster Recovery ──────────────────────────────────────────────────────
+  backup_retention_period = 7                        # keep 7 daily automated backups
+  backup_window           = "02:00-03:00"            # take backup at 2 AM UTC (low traffic)
+  maintenance_window      = "Mon:04:00-Mon:05:00"    # patching after backup window
 
-  skip_final_snapshot        = true
-  deletion_protection        = false
-  publicly_accessible        = false
-  auto_minor_version_upgrade = true
+  skip_final_snapshot         = false                                       # always take a snapshot before destroy
+  final_snapshot_identifier   = "${local.name_prefix}-postgres-final-snap"  # named so it's easy to find
+  deletion_protection         = true                 # prevent accidental terraform destroy
+  publicly_accessible         = false
+  auto_minor_version_upgrade  = true
 
-  # Performance Insights requires instance class >= db.t3.small; disable on micro
+  # Performance Insights (requires db.t3.small+; disable on db.t3.micro)
   performance_insights_enabled = false
 
-  tags = { Name = "${local.name_prefix}-postgres" }
+  # Export PostgreSQL logs to CloudWatch for audit + recovery diagnostics
+  enabled_cloudwatch_logs_exports = ["postgresql"]
+
+  tags = {
+    Name   = "${local.name_prefix}-postgres"
+    Backup = "true"   # picked up by AWS Backup selection in disaster_recovery.tf
+  }
 }

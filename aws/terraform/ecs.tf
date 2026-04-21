@@ -311,8 +311,16 @@ resource "aws_ecs_task_definition" "flink_jm" {
         "jobmanager.memory.process.size: 1600m",
         "taskmanager.memory.process.size: 1728m",
         "parallelism.default: 2",
-        "state.backend: hashmap",
-        "execution.checkpointing.enabled: false"
+        "state.backend: rocksdb",
+        "state.checkpoints.dir: s3://${aws_s3_bucket.flink.bucket}/checkpoints",
+        "state.savepoints.dir: s3://${aws_s3_bucket.flink.bucket}/savepoints",
+        "execution.checkpointing.enabled: true",
+        "execution.checkpointing.interval: 60000",
+        "execution.checkpointing.mode: EXACTLY_ONCE",
+        "execution.checkpointing.externalized-checkpoint-retention: RETAIN_ON_CANCELLATION",
+        "restart-strategy: fixed-delay",
+        "restart-strategy.fixed-delay.attempts: 3",
+        "restart-strategy.fixed-delay.delay: 30s"
       ]) }
     ]
     logConfiguration = local.log_config["flink-jm"]
@@ -381,8 +389,16 @@ resource "aws_ecs_task_definition" "flink_tm" {
         "taskmanager.memory.process.size: 1728m",
         "taskmanager.numberOfTaskSlots: 4",
         "parallelism.default: 2",
-        "state.backend: hashmap",
-        "execution.checkpointing.enabled: false"
+        "state.backend: rocksdb",
+        "state.checkpoints.dir: s3://${aws_s3_bucket.flink.bucket}/checkpoints",
+        "state.savepoints.dir: s3://${aws_s3_bucket.flink.bucket}/savepoints",
+        "execution.checkpointing.enabled: true",
+        "execution.checkpointing.interval: 60000",
+        "execution.checkpointing.mode: EXACTLY_ONCE",
+        "execution.checkpointing.externalized-checkpoint-retention: RETAIN_ON_CANCELLATION",
+        "restart-strategy: fixed-delay",
+        "restart-strategy.fixed-delay.attempts: 3",
+        "restart-strategy.fixed-delay.delay: 30s"
       ]) }
     ]
     logConfiguration = local.log_config["flink-tm"]
