@@ -18,7 +18,7 @@ import os
 import time
 from contextlib import contextmanager
 
-from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 import psycopg2
 import psycopg2.extras
@@ -38,11 +38,16 @@ REDIS_HOST     = os.getenv("REDIS_HOST", "redis")
 REDIS_PORT     = int(os.getenv("REDIS_PORT", "6379"))
 REDIS_PASSWORD = os.getenv("REDIS_PASSWORD") or None
 
+# ROOT_PATH is set to "/urbanmove" in production (ECS env var).
+# Tells FastAPI its external prefix so OpenAPI docs + redirects are correct.
+ROOT_PATH = os.getenv("ROOT_PATH", "")
+
 INIT_SQL_PATH = os.path.join(os.path.dirname(__file__), "init_db.sql")
 
 app = FastAPI(
     title="UrbanMove API",
     version="2.0",
+    root_path=ROOT_PATH,
     description=(
         "Smart Mobility Platform — Real-time fleet, congestion, and alerts API.\n\n"
         "**Authentication:** Obtain a JWT from AWS Cognito and pass it as:\n"
@@ -50,6 +55,23 @@ app = FastAPI(
         "**Roles:** passenger → driver → operator → admin"
     ),
 )
+
+
+# ── Path-prefix stripping middleware ──────────────────────────────────────────
+# The ALB forwards requests as-is (no path rewriting), so a request to
+# https://project.shanmu.me/urbanmove/health arrives at the container
+# as GET /urbanmove/health. This middleware strips the ROOT_PATH prefix
+# before FastAPI's router runs, so the existing route handlers (/health,
+# /fleet/live, etc.) continue to work without any changes.
+# The ALB & ECS health checks hit /health directly — they are unaffected
+# because "/health" does not start with "/urbanmove".
+@app.middleware("http")
+async def strip_root_path_prefix(request: Request, call_next):
+    if ROOT_PATH and request.url.path.startswith(ROOT_PATH):
+        stripped = request.url.path[len(ROOT_PATH):]
+        request.scope["path"] = stripped if stripped else "/"
+        request.scope["raw_path"] = request.scope["path"].encode()
+    return await call_next(request)
 
 
 # ── Startup ───────────────────────────────────────────────────────────────────

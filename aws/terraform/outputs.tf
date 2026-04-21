@@ -8,6 +8,11 @@ output "api_endpoint" {
   value       = "https://${aws_lb.api.dns_name}"
 }
 
+output "api_endpoint_custom" {
+  description = "UrbanMove API via custom domain (use this after NS records are updated)"
+  value       = "https://project.shanmu.me/urbanmove"
+}
+
 output "alb_dns_name" {
   description = "ALB DNS name (without http://)"
   value       = aws_lb.api.dns_name

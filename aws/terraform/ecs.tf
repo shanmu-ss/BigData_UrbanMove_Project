@@ -178,7 +178,8 @@ resource "aws_ecs_task_definition" "api" {
       { name = "REDIS_PORT",             value = "6379" },
       { name = "COGNITO_REGION",         value = var.aws_region },
       { name = "COGNITO_USER_POOL_ID",   value = aws_cognito_user_pool.urbanmove.id },
-      { name = "COGNITO_APP_CLIENT_ID",  value = aws_cognito_user_pool_client.api.id }
+      { name = "COGNITO_APP_CLIENT_ID",  value = aws_cognito_user_pool_client.api.id },
+      { name = "ROOT_PATH",              value = "/urbanmove" }
     ]
     secrets = [
       { name = "POSTGRES_PASSWORD", valueFrom = "${aws_secretsmanager_secret.db.arn}:password::" }

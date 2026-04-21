@@ -1,28 +1,21 @@
 # ============================================================
-#  ACM — Self-Signed TLS Certificate for HTTPS on the ALB
+#  ACM — TLS Certificates
 #
-#  Why self-signed?
-#    The project uses the raw ALB DNS name (no custom domain),
-#    so ACM DNS/email validation is not possible. A self-signed
-#    cert is imported directly — traffic is still TLS-encrypted
-#    end-to-end. API clients (Bruno / Postman) should either:
-#      a) Disable SSL certificate verification, or
-#      b) Import the cert PEM from the Terraform output:
-#             terraform output -raw api_tls_cert_pem
+#  1. Self-signed cert (urbanmove-api.local) — used as the ALB
+#     default cert so direct ALB DNS access still works over HTTPS
+#     (browser will show "not secure" for the raw ALB hostname).
 #
-#  To use a real domain later:
-#    1. Set var.domain_name = "api.yourdomain.com"
-#    2. Replace tls_self_signed_cert with aws_acm_certificate
-#       (validation_method = "DNS") and add a Route53 alias record.
+#  2. CA-signed cert (project.shanmu.me) — issued free by ACM via
+#     DNS validation. Route 53 auto-creates the validation CNAME.
+#     No browser warnings once NS records point to Route 53.
 # ============================================================
 
-# ── RSA Private Key ───────────────────────────────────────────────────────────
+# ── 1. Self-Signed Certificate (raw ALB DNS fallback) ─────────────────────────
 resource "tls_private_key" "api" {
   algorithm = "RSA"
   rsa_bits  = 2048
 }
 
-# ── Self-Signed Certificate (1 year) ─────────────────────────────────────────
 resource "tls_self_signed_cert" "api" {
   private_key_pem = tls_private_key.api.private_key_pem
 
@@ -31,8 +24,7 @@ resource "tls_self_signed_cert" "api" {
     organization = "UrbanMove Smart Mobility"
   }
 
-  # Valid for 1 year; re-apply to rotate
-  validity_period_hours = 8760
+  validity_period_hours = 8760  # 1 year
 
   allowed_uses = [
     "key_encipherment",
@@ -40,32 +32,65 @@ resource "tls_self_signed_cert" "api" {
     "server_auth",
   ]
 
-  # Include as a SAN so modern clients accept it
   dns_names = [var.domain_name]
 }
 
-# ── Import into ACM ───────────────────────────────────────────────────────────
-# ACM accepts externally generated (including self-signed) certs via import.
 resource "aws_acm_certificate" "api" {
   private_key      = tls_private_key.api.private_key_pem
   certificate_body = tls_self_signed_cert.api.cert_pem
 
-  tags = { Name = "${local.name_prefix}-api-cert" }
+  tags = { Name = "${local.name_prefix}-api-cert-selfsigned" }
 
-  # Replace cert before destroying to avoid listener downtime
   lifecycle {
     create_before_destroy = true
   }
 }
 
+# ── 2. CA-Signed Certificate: project.shanmu.me ──────────────────────────────
+# ACM issues this free of charge; DNS validation is fully automated
+# via the aws_route53_record.acm_validation records in route53.tf.
+# NOTE: Validation blocks until Route 53 NS records are live at the
+#       registrar. Update NS records first, then re-run terraform apply.
+resource "aws_acm_certificate" "project_shanmu_me" {
+  domain_name       = "project.shanmu.me"
+  validation_method = "DNS"
+
+  # Include wildcard to cover future subpaths without a new cert request
+  subject_alternative_names = ["*.project.shanmu.me"]
+
+  tags = { Name = "${local.name_prefix}-project-shanmu-me-cert" }
+
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+
+# Waits for ACM to confirm DNS ownership (requires NS propagation first)
+resource "aws_acm_certificate_validation" "project_shanmu_me" {
+  certificate_arn = aws_acm_certificate.project_shanmu_me.arn
+
+  validation_record_fqdns = [
+    for r in aws_route53_record.acm_validation : r.fqdn
+  ]
+
+  timeouts {
+    create = "30m"  # allow time for NS propagation + ACM polling
+  }
+}
+
 # ── Outputs ───────────────────────────────────────────────────────────────────
 output "api_certificate_arn" {
-  description = "ACM certificate ARN attached to the HTTPS listener"
+  description = "Self-signed ACM cert ARN (raw ALB DNS fallback)"
   value       = aws_acm_certificate.api.arn
 }
 
+output "project_certificate_arn" {
+  description = "CA-signed ACM cert ARN for project.shanmu.me"
+  value       = aws_acm_certificate.project_shanmu_me.arn
+}
+
 output "api_tls_cert_pem" {
-  description = "Self-signed TLS cert PEM — import into Bruno/Postman to suppress cert warnings"
+  description = "Self-signed TLS cert PEM — import into Bruno/Postman for raw ALB access"
   value       = tls_self_signed_cert.api.cert_pem
   sensitive   = false
 }
