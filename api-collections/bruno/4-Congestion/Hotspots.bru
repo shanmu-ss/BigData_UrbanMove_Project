@@ -1,0 +1,38 @@
+meta {
+  name: Congestion Hotspots
+  type: http
+  seq: 1
+}
+
+get {
+  url: {{base_url}}/congestion/hotspots
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{bearer_token}}
+}
+
+tests {
+  test("Returns 200", function() {
+    expect(res.status).to.equal(200);
+  });
+
+  test("Response has hotspots array", function() {
+    expect(res.body).to.have.property("hotspots");
+    expect(res.body.hotspots).to.be.an("array");
+  });
+
+  test("Response has count", function() {
+    expect(res.body).to.have.property("count");
+  });
+
+  test("Hotspots have avg_score > 0.5 (when data present)", function() {
+    if (res.body.hotspots.length > 0) {
+      res.body.hotspots.forEach(h => {
+        expect(h.avg_score).to.be.above(0.5);
+      });
+    }
+  });
+}

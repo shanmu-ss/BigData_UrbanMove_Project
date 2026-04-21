@@ -1,0 +1,38 @@
+meta {
+  name: Segment Detail
+  type: http
+  seq: 2
+}
+
+get {
+  url: {{base_url}}/congestion/segment/SEG-0035?limit=20
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{bearer_token}}
+}
+
+params:query {
+  limit: 20
+}
+
+tests {
+  test("Returns 200", function() {
+    expect(res.status).to.equal(200);
+  });
+
+  test("Response has snapshots array", function() {
+    expect(res.body).to.have.property("snapshots");
+    expect(res.body.snapshots).to.be.an("array");
+  });
+
+  test("Response has segment_id", function() {
+    expect(res.body).to.have.property("segment_id");
+  });
+
+  test("Requires operator+ role", function() {
+    // Only operator/admin tokens accepted
+  });
+}

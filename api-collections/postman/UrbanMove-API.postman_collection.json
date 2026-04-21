@@ -1,0 +1,632 @@
+{
+  "info": {
+    "name": "UrbanMove API",
+    "description": "Smart Mobility Platform — complete API test collection.\n\n**Setup:** Run '1-Auth / Get Token' first. The test script auto-saves the IdToken to the `bearer_token` collection variable. All other requests use that variable automatically.\n\n**Roles:** passenger → driver → operator → admin\n\n**Base URL:** `http://urbanmove-prod-alb-1546679543.us-east-1.elb.amazonaws.com`",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json",
+    "version": "2.1.0"
+  },
+  "auth": {
+    "type": "bearer",
+    "bearer": [
+      {
+        "key": "token",
+        "value": "{{bearer_token}}",
+        "type": "string"
+      }
+    ]
+  },
+  "variable": [
+    {
+      "key": "base_url",
+      "value": "http://urbanmove-prod-alb-1546679543.us-east-1.elb.amazonaws.com",
+      "type": "string"
+    },
+    {
+      "key": "cognito_url",
+      "value": "https://cognito-idp.us-east-1.amazonaws.com",
+      "type": "string"
+    },
+    {
+      "key": "client_id",
+      "value": "5cmvdrpmqm975887h7g5rk4bqc",
+      "type": "string"
+    },
+    {
+      "key": "username",
+      "value": "admin@urbanmove.com",
+      "type": "string"
+    },
+    {
+      "key": "password",
+      "value": "UrbanMove@2024",
+      "type": "string"
+    },
+    {
+      "key": "bearer_token",
+      "value": "",
+      "type": "string"
+    }
+  ],
+  "item": [
+    {
+      "name": "1 - Auth",
+      "item": [
+        {
+          "name": "Get Token (Cognito Login)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Login succeeds (200)', function() {",
+                  "    pm.response.to.have.status(200);",
+                  "});",
+                  "",
+                  "pm.test('Response has IdToken', function() {",
+                  "    const body = pm.response.json();",
+                  "    pm.expect(body.AuthenticationResult).to.have.property('IdToken');",
+                  "});",
+                  "",
+                  "pm.test('Response has AccessToken', function() {",
+                  "    const body = pm.response.json();",
+                  "    pm.expect(body.AuthenticationResult).to.have.property('AccessToken');",
+                  "});",
+                  "",
+                  "pm.test('Token type is Bearer', function() {",
+                  "    const body = pm.response.json();",
+                  "    pm.expect(body.AuthenticationResult.TokenType).to.equal('Bearer');",
+                  "});",
+                  "",
+                  "// Auto-save token to collection variable",
+                  "if (pm.response.code === 200) {",
+                  "    const body = pm.response.json();",
+                  "    const token = body.AuthenticationResult.IdToken;",
+                  "    pm.collectionVariables.set('bearer_token', token);",
+                  "    console.log('✅ bearer_token saved. Expires in:', body.AuthenticationResult.ExpiresIn, 'seconds');",
+                  "} else {",
+                  "    console.error('❌ Login failed:', pm.response.text());",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/x-amz-json-1.1"
+              },
+              {
+                "key": "X-Amz-Target",
+                "value": "AWSCognitoIdentityProviderService.InitiateAuth"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"AuthFlow\": \"USER_PASSWORD_AUTH\",\n  \"ClientId\": \"{{client_id}}\",\n  \"AuthParameters\": {\n    \"USERNAME\": \"{{username}}\",\n    \"PASSWORD\": \"{{password}}\"\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": {
+              "raw": "{{cognito_url}}",
+              "host": ["{{cognito_url}}"]
+            },
+            "description": "Authenticates against AWS Cognito and saves the IdToken as `bearer_token`. Run this first before any other request.\n\nThe test script automatically stores the token in the `bearer_token` collection variable."
+          }
+        }
+      ]
+    },
+    {
+      "name": "2 - System",
+      "item": [
+        {
+          "name": "Health Check",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Health endpoint returns 200', function() {",
+                  "    pm.response.to.have.status(200);",
+                  "});",
+                  "",
+                  "pm.test('PostgreSQL is ok', function() {",
+                  "    const body = pm.response.json();",
+                  "    pm.expect(body.checks.postgres).to.equal('ok');",
+                  "});",
+                  "",
+                  "pm.test('Redis is ok', function() {",
+                  "    const body = pm.response.json();",
+                  "    pm.expect(body.checks.redis).to.equal('ok');",
+                  "});",
+                  "",
+                  "pm.test('Overall status is ok', function() {",
+                  "    const body = pm.response.json();",
+                  "    pm.expect(body.status).to.equal('ok');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/health",
+              "host": ["{{base_url}}"],
+              "path": ["health"]
+            },
+            "description": "**Public endpoint** — no authentication required.\n\nReturns PostgreSQL and Redis connectivity status. Used as the ECS health probe target."
+          }
+        }
+      ]
+    },
+    {
+      "name": "3 - Fleet",
+      "item": [
+        {
+          "name": "Live Vehicles",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Returns 200', function() {",
+                  "    pm.response.to.have.status(200);",
+                  "});",
+                  "",
+                  "pm.test('Response has vehicles array', function() {",
+                  "    const body = pm.response.json();",
+                  "    pm.expect(body).to.have.property('vehicles');",
+                  "    pm.expect(body.vehicles).to.be.an('array');",
+                  "});",
+                  "",
+                  "pm.test('Response has count', function() {",
+                  "    const body = pm.response.json();",
+                  "    pm.expect(body).to.have.property('count');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/fleet/live?limit=20",
+              "host": ["{{base_url}}"],
+              "path": ["fleet", "live"],
+              "query": [
+                {
+                  "key": "limit",
+                  "value": "20"
+                }
+              ]
+            },
+            "description": "**Requires passenger+ role.**\n\nReturns all vehicles currently tracked in the Redis live cache."
+          }
+        },
+        {
+          "name": "Vehicle Detail",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Returns 200 or 404', function() {",
+                  "    pm.expect([200, 404]).to.include(pm.response.code);",
+                  "});",
+                  "",
+                  "if (pm.response.code === 200) {",
+                  "    pm.test('Has vehicle_id', function() {",
+                  "        const body = pm.response.json();",
+                  "        pm.expect(body).to.have.property('vehicle_id');",
+                  "    });",
+                  "}",
+                  "",
+                  "if (pm.response.code === 404) {",
+                  "    pm.test('404 detail mentions live cache', function() {",
+                  "        const body = pm.response.json();",
+                  "        pm.expect(body.detail).to.include('not in live cache');",
+                  "    });",
+                  "}"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/fleet/vehicle/VH-0001",
+              "host": ["{{base_url}}"],
+              "path": ["fleet", "vehicle", "VH-0001"]
+            },
+            "description": "**Requires passenger+ role.**\n\nReturns the live state of a single vehicle from Redis. Returns 404 if the vehicle ID is not currently in the live cache."
+          }
+        },
+        {
+          "name": "Vehicle History",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Returns 200', function() {",
+                  "    pm.response.to.have.status(200);",
+                  "});",
+                  "",
+                  "pm.test('Response has events array', function() {",
+                  "    const body = pm.response.json();",
+                  "    pm.expect(body).to.have.property('events');",
+                  "    pm.expect(body.events).to.be.an('array');",
+                  "});",
+                  "",
+                  "pm.test('Response has vehicle_id', function() {",
+                  "    const body = pm.response.json();",
+                  "    pm.expect(body).to.have.property('vehicle_id');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/fleet/history/VH-0001?limit=10",
+              "host": ["{{base_url}}"],
+              "path": ["fleet", "history", "VH-0001"],
+              "query": [
+                {
+                  "key": "limit",
+                  "value": "10"
+                }
+              ]
+            },
+            "description": "**Requires driver+ role.**\n\nReturns historical telemetry events for a vehicle from PostgreSQL, ordered by timestamp descending."
+          }
+        }
+      ]
+    },
+    {
+      "name": "4 - Congestion",
+      "item": [
+        {
+          "name": "Congestion Hotspots",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Returns 200', function() {",
+                  "    pm.response.to.have.status(200);",
+                  "});",
+                  "",
+                  "pm.test('Response has hotspots array', function() {",
+                  "    const body = pm.response.json();",
+                  "    pm.expect(body).to.have.property('hotspots');",
+                  "    pm.expect(body.hotspots).to.be.an('array');",
+                  "});",
+                  "",
+                  "pm.test('Response has count', function() {",
+                  "    const body = pm.response.json();",
+                  "    pm.expect(body).to.have.property('count');",
+                  "});",
+                  "",
+                  "pm.test('Hotspots avg_score > 0.5 (when data present)', function() {",
+                  "    const body = pm.response.json();",
+                  "    body.hotspots.forEach(function(h) {",
+                  "        pm.expect(h.avg_score).to.be.above(0.5);",
+                  "    });",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/congestion/hotspots",
+              "host": ["{{base_url}}"],
+              "path": ["congestion", "hotspots"]
+            },
+            "description": "**Requires passenger+ role.**\n\nReturns road segments with average congestion score > 0.5 from the `vw_congestion_hotspots` view."
+          }
+        },
+        {
+          "name": "Segment Detail",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Returns 200', function() {",
+                  "    pm.response.to.have.status(200);",
+                  "});",
+                  "",
+                  "pm.test('Response has snapshots array', function() {",
+                  "    const body = pm.response.json();",
+                  "    pm.expect(body).to.have.property('snapshots');",
+                  "    pm.expect(body.snapshots).to.be.an('array');",
+                  "});",
+                  "",
+                  "pm.test('Response has segment_id', function() {",
+                  "    const body = pm.response.json();",
+                  "    pm.expect(body).to.have.property('segment_id');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/congestion/segment/SEG-0035?limit=20",
+              "host": ["{{base_url}}"],
+              "path": ["congestion", "segment", "SEG-0035"],
+              "query": [
+                {
+                  "key": "limit",
+                  "value": "20"
+                }
+              ]
+            },
+            "description": "**Requires operator+ role.**\n\nReturns the congestion timeline (snapshots) for a specific road segment."
+          }
+        }
+      ]
+    },
+    {
+      "name": "5 - Alerts",
+      "item": [
+        {
+          "name": "Recent Alerts",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Returns 200', function() {",
+                  "    pm.response.to.have.status(200);",
+                  "});",
+                  "",
+                  "pm.test('Response has alerts array', function() {",
+                  "    const body = pm.response.json();",
+                  "    pm.expect(body).to.have.property('alerts');",
+                  "    pm.expect(body.alerts).to.be.an('array');",
+                  "});",
+                  "",
+                  "pm.test('Response has count', function() {",
+                  "    const body = pm.response.json();",
+                  "    pm.expect(body).to.have.property('count');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/alerts/recent?limit=20",
+              "host": ["{{base_url}}"],
+              "path": ["alerts", "recent"],
+              "query": [
+                {
+                  "key": "limit",
+                  "value": "20"
+                },
+                {
+                  "key": "severity",
+                  "value": "critical",
+                  "disabled": true,
+                  "description": "Filter by severity: info | warning | critical"
+                }
+              ]
+            },
+            "description": "**Requires operator+ role.**\n\nReturns recent alerts. Optionally filter by `severity` (info | warning | critical)."
+          }
+        },
+        {
+          "name": "Alerts Summary",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Returns 200', function() {",
+                  "    pm.response.to.have.status(200);",
+                  "});",
+                  "",
+                  "pm.test('Response has groups array', function() {",
+                  "    const body = pm.response.json();",
+                  "    pm.expect(body).to.have.property('groups');",
+                  "    pm.expect(body.groups).to.be.an('array');",
+                  "});",
+                  "",
+                  "pm.test('Window is 1h', function() {",
+                  "    const body = pm.response.json();",
+                  "    pm.expect(body.window).to.equal('1h');",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/alerts/summary",
+              "host": ["{{base_url}}"],
+              "path": ["alerts", "summary"]
+            },
+            "description": "**Requires operator+ role.**\n\nReturns alert type/severity breakdown aggregated over the last hour."
+          }
+        }
+      ]
+    },
+    {
+      "name": "6 - Stats",
+      "item": [
+        {
+          "name": "Stats Overview",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Returns 200', function() {",
+                  "    pm.response.to.have.status(200);",
+                  "});",
+                  "",
+                  "pm.test('Has total_events', function() {",
+                  "    const body = pm.response.json();",
+                  "    pm.expect(body).to.have.property('total_events');",
+                  "});",
+                  "",
+                  "pm.test('Has active_vehicles', function() {",
+                  "    const body = pm.response.json();",
+                  "    pm.expect(body).to.have.property('active_vehicles');",
+                  "});",
+                  "",
+                  "pm.test('Has live_cache_size', function() {",
+                  "    const body = pm.response.json();",
+                  "    pm.expect(body).to.have.property('live_cache_size');",
+                  "});",
+                  "",
+                  "pm.test('Has requested_by (proves auth works)', function() {",
+                  "    const body = pm.response.json();",
+                  "    pm.expect(body).to.have.property('requested_by');",
+                  "    pm.expect(body.requested_by).to.be.a('string');",
+                  "    console.log('Auth identity:', body.requested_by);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/stats/overview",
+              "host": ["{{base_url}}"],
+              "path": ["stats", "overview"]
+            },
+            "description": "**Requires operator+ role.**\n\nReturns platform-wide metrics: total events, snapshots, active vehicles (last 5 min), alerts (last hour), hotspot count, and Redis live cache size."
+          }
+        }
+      ]
+    },
+    {
+      "name": "7 - Route",
+      "item": [
+        {
+          "name": "Recommend Route",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('Returns 200', function() {",
+                  "    pm.response.to.have.status(200);",
+                  "});",
+                  "",
+                  "pm.test('Has distance_km > 0', function() {",
+                  "    const body = pm.response.json();",
+                  "    pm.expect(body).to.have.property('distance_km');",
+                  "    pm.expect(body.distance_km).to.be.above(0);",
+                  "});",
+                  "",
+                  "pm.test('Has estimated_duration_min > 0', function() {",
+                  "    const body = pm.response.json();",
+                  "    pm.expect(body).to.have.property('estimated_duration_min');",
+                  "    pm.expect(body.estimated_duration_min).to.be.above(0);",
+                  "});",
+                  "",
+                  "pm.test('Has origin and dest', function() {",
+                  "    const body = pm.response.json();",
+                  "    pm.expect(body).to.have.property('origin');",
+                  "    pm.expect(body).to.have.property('dest');",
+                  "});",
+                  "",
+                  "pm.test('Has avoid_segments array', function() {",
+                  "    const body = pm.response.json();",
+                  "    pm.expect(body).to.have.property('avoid_segments');",
+                  "    pm.expect(body.avoid_segments).to.be.an('array');",
+                  "});",
+                  "",
+                  "pm.test('Has confidence score', function() {",
+                  "    const body = pm.response.json();",
+                  "    pm.expect(body).to.have.property('confidence');",
+                  "});",
+                  "",
+                  "pm.test('Has requested_by (proves auth works)', function() {",
+                  "    const body = pm.response.json();",
+                  "    pm.expect(body).to.have.property('requested_by');",
+                  "    console.log('Auth identity:', body.requested_by);",
+                  "});"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/route/recommend?origin_lat=40.7128&origin_lon=-74.0060&dest_lat=40.7580&dest_lon=-73.9855",
+              "host": ["{{base_url}}"],
+              "path": ["route", "recommend"],
+              "query": [
+                {
+                  "key": "origin_lat",
+                  "value": "40.7128",
+                  "description": "Origin latitude (NYC downtown)"
+                },
+                {
+                  "key": "origin_lon",
+                  "value": "-74.0060",
+                  "description": "Origin longitude"
+                },
+                {
+                  "key": "dest_lat",
+                  "value": "40.7580",
+                  "description": "Destination latitude (Midtown)"
+                },
+                {
+                  "key": "dest_lon",
+                  "value": "-73.9855",
+                  "description": "Destination longitude"
+                }
+              ]
+            },
+            "description": "**Requires passenger+ role.**\n\nReturns an intelligent route recommendation including estimated duration and high-congestion segments to avoid, based on live congestion data."
+          }
+        }
+      ]
+    }
+  ]
+}

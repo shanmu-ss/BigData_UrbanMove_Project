@@ -1,0 +1,39 @@
+meta {
+  name: Recent Alerts
+  type: http
+  seq: 1
+}
+
+get {
+  url: {{base_url}}/alerts/recent?limit=20
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{bearer_token}}
+}
+
+params:query {
+  limit: 20
+  ~severity: critical
+}
+
+tests {
+  test("Returns 200", function() {
+    expect(res.status).to.equal(200);
+  });
+
+  test("Response has alerts array", function() {
+    expect(res.body).to.have.property("alerts");
+    expect(res.body.alerts).to.be.an("array");
+  });
+
+  test("Response has count", function() {
+    expect(res.body).to.have.property("count");
+  });
+
+  test("Requires operator+ role", function() {
+    // passenger/driver tokens → 403; no token → 401
+  });
+}

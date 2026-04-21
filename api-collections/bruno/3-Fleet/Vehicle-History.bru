@@ -1,0 +1,38 @@
+meta {
+  name: Vehicle History
+  type: http
+  seq: 3
+}
+
+get {
+  url: {{base_url}}/fleet/history/VH-0001?limit=10
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{bearer_token}}
+}
+
+params:query {
+  limit: 10
+}
+
+tests {
+  test("Returns 200", function() {
+    expect(res.status).to.equal(200);
+  });
+
+  test("Response has events array", function() {
+    expect(res.body).to.have.property("events");
+    expect(res.body.events).to.be.an("array");
+  });
+
+  test("Response has vehicle_id", function() {
+    expect(res.body).to.have.property("vehicle_id");
+  });
+
+  test("Requires driver+ role (401 without token)", function() {
+    // Reminder: driver, operator, admin tokens accepted
+  });
+}

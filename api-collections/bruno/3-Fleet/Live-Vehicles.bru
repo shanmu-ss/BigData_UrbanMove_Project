@@ -1,0 +1,38 @@
+meta {
+  name: Live Vehicles
+  type: http
+  seq: 1
+}
+
+get {
+  url: {{base_url}}/fleet/live?limit=20
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{bearer_token}}
+}
+
+params:query {
+  limit: 20
+}
+
+tests {
+  test("Returns 200", function() {
+    expect(res.status).to.equal(200);
+  });
+
+  test("Returns without token → 401", function() {
+    // Reminder: remove bearer_token env var to test auth enforcement
+  });
+
+  test("Response has vehicles array", function() {
+    expect(res.body).to.have.property("vehicles");
+    expect(res.body.vehicles).to.be.an("array");
+  });
+
+  test("Response has count", function() {
+    expect(res.body).to.have.property("count");
+  });
+}

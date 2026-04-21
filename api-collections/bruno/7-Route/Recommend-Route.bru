@@ -1,0 +1,56 @@
+meta {
+  name: Recommend Route
+  type: http
+  seq: 1
+}
+
+post {
+  url: {{base_url}}/route/recommend?origin_lat=40.7128&origin_lon=-74.0060&dest_lat=40.7580&dest_lon=-73.9855
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{bearer_token}}
+}
+
+params:query {
+  origin_lat: 40.7128
+  origin_lon: -74.0060
+  dest_lat: 40.7580
+  dest_lon: -73.9855
+}
+
+tests {
+  test("Returns 200", function() {
+    expect(res.status).to.equal(200);
+  });
+
+  test("Response has distance_km", function() {
+    expect(res.body).to.have.property("distance_km");
+    expect(res.body.distance_km).to.be.above(0);
+  });
+
+  test("Response has estimated_duration_min", function() {
+    expect(res.body).to.have.property("estimated_duration_min");
+    expect(res.body.estimated_duration_min).to.be.above(0);
+  });
+
+  test("Response has origin and dest", function() {
+    expect(res.body).to.have.property("origin");
+    expect(res.body).to.have.property("dest");
+  });
+
+  test("Response has avoid_segments array", function() {
+    expect(res.body).to.have.property("avoid_segments");
+    expect(res.body.avoid_segments).to.be.an("array");
+  });
+
+  test("Response has confidence score", function() {
+    expect(res.body).to.have.property("confidence");
+  });
+
+  test("Response has requested_by (proves auth works)", function() {
+    expect(res.body).to.have.property("requested_by");
+  });
+}

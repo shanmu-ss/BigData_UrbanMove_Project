@@ -1,0 +1,29 @@
+meta {
+  name: Health Check
+  type: http
+  seq: 1
+}
+
+get {
+  url: {{base_url}}/health
+  body: none
+  auth: none
+}
+
+tests {
+  test("Health endpoint returns 200", function() {
+    expect(res.status).to.equal(200);
+  });
+
+  test("PostgreSQL is ok", function() {
+    expect(res.body.checks.postgres).to.equal("ok");
+  });
+
+  test("Redis is ok", function() {
+    expect(res.body.checks.redis).to.equal("ok");
+  });
+
+  test("Overall status is ok", function() {
+    expect(res.body.status).to.equal("ok");
+  });
+}

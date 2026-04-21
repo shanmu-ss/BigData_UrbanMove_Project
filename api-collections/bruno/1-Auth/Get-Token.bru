@@ -1,0 +1,56 @@
+meta {
+  name: Get Token (Cognito Login)
+  type: http
+  seq: 1
+}
+
+post {
+  url: {{cognito_url}}
+  body: json
+  auth: none
+}
+
+headers {
+  Content-Type: application/x-amz-json-1.1
+  X-Amz-Target: AWSCognitoIdentityProviderService.InitiateAuth
+}
+
+body:json {
+  {
+    "AuthFlow": "USER_PASSWORD_AUTH",
+    "ClientId": "{{client_id}}",
+    "AuthParameters": {
+      "USERNAME": "{{username}}",
+      "PASSWORD": "{{password}}"
+    }
+  }
+}
+
+script:post-response {
+  if (res.status === 200) {
+    const token = res.body.AuthenticationResult.IdToken;
+    bru.setEnvVar("bearer_token", token);
+    console.log("✅ Token saved to bearer_token env var");
+    console.log("Expires in:", res.body.AuthenticationResult.ExpiresIn, "seconds");
+  } else {
+    console.error("❌ Login failed:", res.body.message || res.body.__type);
+  }
+}
+
+tests {
+  test("Login succeeds (200)", function() {
+    expect(res.status).to.equal(200);
+  });
+
+  test("Response has IdToken", function() {
+    expect(res.body.AuthenticationResult).to.have.property("IdToken");
+  });
+
+  test("Response has AccessToken", function() {
+    expect(res.body.AuthenticationResult).to.have.property("AccessToken");
+  });
+
+  test("Token type is Bearer", function() {
+    expect(res.body.AuthenticationResult.TokenType).to.equal("Bearer");
+  });
+}

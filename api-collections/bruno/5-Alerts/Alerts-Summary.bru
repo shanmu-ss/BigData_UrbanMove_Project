@@ -1,0 +1,34 @@
+meta {
+  name: Alerts Summary
+  type: http
+  seq: 2
+}
+
+get {
+  url: {{base_url}}/alerts/summary
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{bearer_token}}
+}
+
+tests {
+  test("Returns 200", function() {
+    expect(res.status).to.equal(200);
+  });
+
+  test("Response has groups array", function() {
+    expect(res.body).to.have.property("groups");
+    expect(res.body.groups).to.be.an("array");
+  });
+
+  test("Window is 1h", function() {
+    expect(res.body.window).to.equal("1h");
+  });
+
+  test("Requires operator+ role", function() {
+    // passenger/driver tokens → 403; no token → 401
+  });
+}

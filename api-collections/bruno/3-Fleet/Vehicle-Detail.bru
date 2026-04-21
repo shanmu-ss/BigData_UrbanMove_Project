@@ -1,0 +1,33 @@
+meta {
+  name: Vehicle Detail
+  type: http
+  seq: 2
+}
+
+get {
+  url: {{base_url}}/fleet/vehicle/VH-0001
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{bearer_token}}
+}
+
+tests {
+  test("Returns 200 or 404", function() {
+    expect([200, 404]).to.include(res.status);
+  });
+
+  test("If 200 — has vehicle_id", function() {
+    if (res.status === 200) {
+      expect(res.body).to.have.property("vehicle_id");
+    }
+  });
+
+  test("If 404 — vehicle not in live cache", function() {
+    if (res.status === 404) {
+      expect(res.body.detail).to.include("not in live cache");
+    }
+  });
+}

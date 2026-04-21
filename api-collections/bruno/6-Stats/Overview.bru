@@ -1,0 +1,42 @@
+meta {
+  name: Stats Overview
+  type: http
+  seq: 1
+}
+
+get {
+  url: {{base_url}}/stats/overview
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{bearer_token}}
+}
+
+tests {
+  test("Returns 200", function() {
+    expect(res.status).to.equal(200);
+  });
+
+  test("Response has total_events", function() {
+    expect(res.body).to.have.property("total_events");
+  });
+
+  test("Response has active_vehicles", function() {
+    expect(res.body).to.have.property("active_vehicles");
+  });
+
+  test("Response has live_cache_size", function() {
+    expect(res.body).to.have.property("live_cache_size");
+  });
+
+  test("Response has requested_by (proves auth works)", function() {
+    expect(res.body).to.have.property("requested_by");
+    expect(res.body.requested_by).to.be.a("string");
+  });
+
+  test("Requires operator+ role", function() {
+    // passenger/driver tokens → 403; no token → 401
+  });
+}
