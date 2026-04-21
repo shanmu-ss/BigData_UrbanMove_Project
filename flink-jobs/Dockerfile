@@ -9,6 +9,12 @@ RUN curl -sSL --fail \
     "https://repo.maven.apache.org/maven2/org/apache/flink/flink-sql-connector-kafka/3.0.2-1.18/flink-sql-connector-kafka-3.0.2-1.18.jar" \
     -o /opt/flink/lib/flink-sql-connector-kafka-3.0.2-1.18.jar
 
+# S3 filesystem plugin — required for state.backend: rocksdb + S3 checkpoint dir.
+# The JAR ships in /opt/flink/opt/ but must be copied to the plugins/ folder
+# so Flink's plugin classloader activates it at startup.
+RUN mkdir -p /opt/flink/plugins/s3-fs-hadoop \
+    && cp /opt/flink/opt/flink-s3-fs-hadoop-*.jar /opt/flink/plugins/s3-fs-hadoop/
+
 # Bundle SQL job and custom entrypoint
 RUN mkdir -p /opt/flink/sql
 COPY segment_aggregation.sql /opt/flink/sql/segment_aggregation.sql

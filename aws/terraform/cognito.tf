@@ -36,13 +36,6 @@ resource "aws_cognito_user_pool" "urbanmove" {
     }
   }
 
-  # Keep ID tokens short-lived for security
-  user_token_validity_units {
-    access_token  = "hours"
-    id_token      = "hours"
-    refresh_token = "days"
-  }
-
   tags = { Name = "${local.name_prefix}-user-pool" }
 }
 

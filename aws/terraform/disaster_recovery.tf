@@ -61,8 +61,10 @@ resource "aws_backup_plan" "main" {
 }
 
 # ── Backup Selection ──────────────────────────────────────────────────────────
-# Tells AWS Backup WHICH resources to back up.
-# Selects all resources tagged with  Backup = "true"
+# NOTE: AWS Backup requires a paid account to back up RDS instances when
+# backup_retention_period = 0.  The vault and plan are kept so that paid-account
+# upgrades automatically activate without any Terraform changes.
+# Re-enable by uncommenting resources and adding Backup=true tag to RDS.
 resource "aws_backup_selection" "main" {
   name         = "${local.name_prefix}-backup-selection"
   plan_id      = aws_backup_plan.main.id
@@ -75,10 +77,9 @@ resource "aws_backup_selection" "main" {
     value = "true"
   }
 
-  # Also target the RDS instance directly by ARN (belt and suspenders)
-  resources = [
-    aws_db_instance.postgres.arn,
-  ]
+  # Paid-account: uncomment to target RDS directly by ARN
+  # resources = [aws_db_instance.postgres.arn]
+  resources = []
 }
 
 # ── IAM Role for AWS Backup ───────────────────────────────────────────────────

@@ -47,13 +47,14 @@ resource "aws_db_instance" "postgres" {
   parameter_group_name   = aws_db_parameter_group.postgres.name
 
   # ── Disaster Recovery ──────────────────────────────────────────────────────
-  backup_retention_period = 7                        # keep 7 daily automated backups
-  backup_window           = "02:00-03:00"            # take backup at 2 AM UTC (low traffic)
+  # NOTE: Free-tier AWS accounts do not support backup_retention_period > 0.
+  # In a paid account, set this to 7 for 7-day automated backup window.
+  backup_retention_period = 0                        # free-tier: automated RDS snapshots not available
+  backup_window           = "02:00-03:00"            # kept for paid-account upgrade path
   maintenance_window      = "Mon:04:00-Mon:05:00"    # patching after backup window
 
-  skip_final_snapshot         = false                                       # always take a snapshot before destroy
-  final_snapshot_identifier   = "${local.name_prefix}-postgres-final-snap"  # named so it's easy to find
-  deletion_protection         = true                 # prevent accidental terraform destroy
+  skip_final_snapshot         = true                 # free-tier: skip final snapshot on destroy
+  deletion_protection         = false                # free-tier: deletion protection requires paid account
   publicly_accessible         = false
   auto_minor_version_upgrade  = true
 
