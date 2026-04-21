@@ -9,8 +9,8 @@ output "api_endpoint" {
 }
 
 output "api_endpoint_custom" {
-  description = "UrbanMove API via custom domain (use this after NS records are updated)"
-  value       = "https://project.shanmu.me/urbanmove"
+  description = "UrbanMove API via custom domain (active after Namecheap CNAME + ACM validation)"
+  value       = "https://urbanmove.shanmu.me/urbanmove"
 }
 
 output "alb_dns_name" {

@@ -18,7 +18,7 @@
   "variable": [
     {
       "key": "base_url",
-      "value": "https://project.shanmu.me/urbanmove",
+      "value": "https://urbanmove.shanmu.me/urbanmove",
       "type": "string"
     },
     {

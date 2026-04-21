@@ -1,13 +1,17 @@
 # ============================================================
 #  ACM — TLS Certificates
 #
-#  1. Self-signed cert (urbanmove-api.local) — used as the ALB
-#     default cert so direct ALB DNS access still works over HTTPS
-#     (browser will show "not secure" for the raw ALB hostname).
+#  1. Self-signed cert (urbanmove-api.local) — ALB default cert,
+#     used when accessing via the raw ALB DNS hostname.
 #
-#  2. CA-signed cert (project.shanmu.me) — issued free by ACM via
-#     DNS validation. Route 53 auto-creates the validation CNAME.
-#     No browser warnings once NS records point to Route 53.
+#  2. CA-signed cert (urbanmove.shanmu.me) — ACM issues this free.
+#     Validation method: DNS (EMAIL not available for .me TLDs via ACM).
+#     Since DNS is at Namecheap (not Route 53), the validation CNAME
+#     must be added MANUALLY at Namecheap.
+#
+#     Run after apply:
+#         terraform output acm_validation_instructions
+#     to get the exact record values to enter at Namecheap.
 # ============================================================
 
 # ── 1. Self-Signed Certificate (raw ALB DNS fallback) ─────────────────────────
@@ -24,7 +28,7 @@ resource "tls_self_signed_cert" "api" {
     organization = "UrbanMove Smart Mobility"
   }
 
-  validity_period_hours = 8760  # 1 year
+  validity_period_hours = 8760
 
   allowed_uses = [
     "key_encipherment",
@@ -46,35 +50,17 @@ resource "aws_acm_certificate" "api" {
   }
 }
 
-# ── 2. CA-Signed Certificate: project.shanmu.me ──────────────────────────────
-# ACM issues this free of charge; DNS validation is fully automated
-# via the aws_route53_record.acm_validation records in route53.tf.
-# NOTE: Validation blocks until Route 53 NS records are live at the
-#       registrar. Update NS records first, then re-run terraform apply.
-resource "aws_acm_certificate" "project_shanmu_me" {
-  domain_name       = "project.shanmu.me"
+# ── 2. CA-Signed Certificate: urbanmove.shanmu.me ────────────────────────────
+# DNS validation — ACM will provide a CNAME record that must be manually
+# added at Namecheap. Once added, ACM validates automatically (5–10 min).
+resource "aws_acm_certificate" "urbanmove_shanmu_me" {
+  domain_name       = "urbanmove.shanmu.me"
   validation_method = "DNS"
 
-  # Include wildcard to cover future subpaths without a new cert request
-  subject_alternative_names = ["*.project.shanmu.me"]
-
-  tags = { Name = "${local.name_prefix}-project-shanmu-me-cert" }
+  tags = { Name = "${local.name_prefix}-urbanmove-shanmu-me-cert" }
 
   lifecycle {
     create_before_destroy = true
-  }
-}
-
-# Waits for ACM to confirm DNS ownership (requires NS propagation first)
-resource "aws_acm_certificate_validation" "project_shanmu_me" {
-  certificate_arn = aws_acm_certificate.project_shanmu_me.arn
-
-  validation_record_fqdns = [
-    for r in aws_route53_record.acm_validation : r.fqdn
-  ]
-
-  timeouts {
-    create = "30m"  # allow time for NS propagation + ACM polling
   }
 }
 
@@ -84,13 +70,35 @@ output "api_certificate_arn" {
   value       = aws_acm_certificate.api.arn
 }
 
-output "project_certificate_arn" {
-  description = "CA-signed ACM cert ARN for project.shanmu.me"
-  value       = aws_acm_certificate.project_shanmu_me.arn
+output "urbanmove_certificate_arn" {
+  description = "CA-signed ACM cert ARN for urbanmove.shanmu.me (PENDING until DNS validation CNAME is added at Namecheap)"
+  value       = aws_acm_certificate.urbanmove_shanmu_me.arn
 }
 
 output "api_tls_cert_pem" {
   description = "Self-signed TLS cert PEM — import into Bruno/Postman for raw ALB access"
   value       = tls_self_signed_cert.api.cert_pem
   sensitive   = false
+}
+
+output "acm_validation_instructions" {
+  description = "Add these records at Namecheap to validate the urbanmove.shanmu.me ACM certificate"
+  value = <<-EOT
+    ┌─────────────────────────────────────────────────────────────────┐
+    │  Namecheap → Advanced DNS → Add these TWO records               │
+    ├──────────┬───────────────────────────────────────────────────────┤
+    │ Record 1 │ Type : CNAME                                          │
+    │          │ Host : urbanmove                                      │
+    │          │ Value: ${aws_lb.api.dns_name}  │
+    │          │ TTL  : Automatic                                      │
+    ├──────────┼───────────────────────────────────────────────────────┤
+    │ Record 2 │ Type : CNAME  (ACM validation)                        │
+    │          │ Host : (see aws_acm_certificate.urbanmove_shanmu_me   │
+    │          │        domain_validation_options in AWS Console)       │
+    │          │ Value: (same — from domain_validation_options)        │
+    │          │ TTL  : Automatic                                       │
+    └──────────┴───────────────────────────────────────────────────────┘
+    After adding both records, run: terraform apply
+    to attach the validated cert to the ALB HTTPS listener.
+  EOT
 }
