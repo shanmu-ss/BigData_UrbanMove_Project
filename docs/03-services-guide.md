@@ -6,6 +6,429 @@
 
 ## Table of Contents
 
+- [Service Overview](#service-overview)
+- [1. Kafka Broker](#1-kafka-broker)
+- [2. Vehicle Simulator](#2-vehicle-simulator)
+- [3. Alerts Processor](#3-alerts-processor)
+- [4. Kafka Connect](#4-kafka-connect)
+- [5. Apache Flink](#5-apache-flink)
+- [6. FastAPI REST Service](#6-fastapi-rest-service)
+- [7. PostgreSQL (RDS)](#7-postgresql-rds)
+- [8. Redis (ElastiCache)](#8-redis-elasticache)
+
+---
+
+## Service Overview
+
+```
+Service               Image                 CPU    Mem    Replicas  Port
+──────────────────────────────────────────────────────────────────────────
+kafka-broker          kafka-broker:latest   1024m  2048m  1         9092/9093
+simulator             simulator:latest      512m   1024m  1         —
+alerts-processor      alerts-proc:latest    512m   1024m  1         —
+kafka-connect         kafka-connect:latest  1024m  2048m  1         8083
+flink-jobmanager      flink:latest          1024m  2048m  1         6123/8081
+flink-taskmanager     flink:latest          1024m  2048m  1         —
+api                   api:latest            512m   1024m  2         8000
+──────────────────────────────────────────────────────────────────────────
+PostgreSQL RDS        aws-managed           db.t3.micro     1       5432
+Redis ElastiCache     aws-managed           cache.t3.micro  1       6379
+```
+
+---
+
+## 1. Kafka Broker
+
+**Image:** `kafka-broker/Dockerfile` → `apache/kafka:3.7.1`
+**ECS service:** `urbanmove-prod-kafka`
+**DNS alias:** `kafka:9092` (ECS Service Connect)
+
+### What It Does
+
+Apache Kafka 3.7.1 running in **KRaft mode** — no ZooKeeper. Acts as the central message bus: all telemetry, alerts, and congestion events flow through it.
+
+### KRaft Mode
+
+```
+Traditional Kafka (pre-3.3):
+  Broker ←→ ZooKeeper cluster (handles leader election, topic metadata)
+  Requires separate 3-node ZooKeeper ensemble
+
+KRaft Mode (Kafka 3.3+, used here):
+  Broker also acts as Raft controller
+  Built-in consensus, no external dependency
+  Single process: simpler ops, faster startup, smaller footprint
+```
+
+### Startup Script (`kafka-start.sh`)
+
+```bash
+# Phase 1: Write server.properties from ECS env vars
+CONTAINER_IP=$(hostname -i | awk '{print $1}')    # e.g. 10.0.20.172
+cat > server.properties <<EOF
+node.id=1
+process.roles=broker,controller
+listeners=PLAINTEXT://:9092,CONTROLLER://:9093
+advertised.listeners=PLAINTEXT://kafka:9092        # Service Connect alias
+auto.create.topics.enable=false                    # topics created by script
+EOF
+
+# Phase 2: Format storage (idempotent)
+CLUSTER_ID=$(kafka-storage.sh random-uuid)
+kafka-storage.sh format -t $CLUSTER_ID -c server.properties --ignore-formatted
+
+# Phase 3: Start broker in background, wait until ready
+kafka-server-start.sh server.properties &
+until kafka-topics.sh --bootstrap-server localhost:9092 --list; do sleep 2; done
+
+# Phase 4: Create all topics with correct policies
+#   Application topics: cleanup.policy=delete (72h retention)
+#   Kafka Connect internal: cleanup.policy=compact (required)
+kafka-topics.sh --create --if-not-exists --topic urbanmove.vehicle.telemetry ...
+kafka-topics.sh --create --if-not-exists --topic _connect-offsets \
+  --config cleanup.policy=compact ...
+```
+
+### Why `auto.create.topics.enable=false` Is Critical
+
+If set to `true`, Kafka auto-creates `_connect-offsets` (and other internal topics) when Kafka Connect first references them — with the default `cleanup.policy=delete`. Kafka Connect then crashes:
+
+```
+ConfigException: Topic '_connect-offsets' ... currently has 'cleanup.policy=delete'.
+Continuing would likely result in eventually losing source connector offsets.
+```
+
+Setting to `false` ensures kafka-start.sh creates all topics with the correct policy **before** any consumer starts.
+
+### Topic Reference
+
+| Topic | Partitions | Cleanup | Retention | Purpose |
+|---|---|---|---|---|
+| `urbanmove.vehicle.telemetry` | 3 | delete | 72h | All vehicle GPS + sensor events |
+| `urbanmove.alerts` | 3 | delete | 72h | Anomaly alerts |
+| `urbanmove.congestion` | 3 | delete | 72h | Flink aggregation output |
+| `urbanmove.traffic.events` | 3 | delete | 72h | Raw traffic observations |
+| `_connect-configs` | 1 | **compact** | ∞ | Connector configuration |
+| `_connect-offsets` | 25 | **compact** | ∞ | Consumer offsets for Connect |
+| `_connect-status` | 5 | **compact** | ∞ | Connector heartbeats |
+
+### ECS Service Connect
+
+```hcl
+service_connect_configuration {
+  service {
+    port_name = "kafka-plaintext"
+    client_alias {
+      port     = 9092
+      dns_name = "kafka"    # stable DNS for all ECS consumers
+    }
+  }
+}
+```
+
+When Kafka restarts (new Fargate task = new IP), the Service Connect sidecar proxy updates routing automatically. All consumers continue using `kafka:9092` without reconfiguration.
+
+---
+
+## 2. Vehicle Simulator
+
+**Image:** `simulator/Dockerfile`
+**ECS service:** `urbanmove-prod-simulator`
+**Source:** `simulator/vehicle_simulator.py`
+
+### What It Does
+
+Generates a continuous stream of realistic GPS and telemetry events for 50 simulated urban vehicles, publishing to Kafka at ~10 events/second.
+
+### Vehicle Physics Model
+
+```python
+class Vehicle:
+    RADIUS_KM = 15   # city radius around NYC (40.7128, -74.0060)
+
+    def move(self):
+        # Realistic speed variation (Gaussian ±3 km/h)
+        self.speed = max(0.0, min(90.0, self.speed + random.gauss(0, 3)))
+        # Gradual heading drift (±5° per tick)
+        self.heading = (self.heading + random.gauss(0, 5)) % 360
+        # Haversine-approximated position update (~1 second at current speed)
+        dist_km = self.speed / 3600.0
+        self.lat += dist_km * cos(radians(self.heading)) / 111.0
+        self.lon += dist_km * sin(radians(self.heading)) / 111.0
+        # Battery drains 0–0.05% per tick, engine temp varies ±0.5°C
+        self.battery_level -= random.uniform(0, 0.05)
+        self.engine_temp   += random.gauss(0, 0.5)
+```
+
+### Kafka Connect Schema Envelope
+
+Messages are wrapped to make JDBC Sink work without a Schema Registry:
+
+```json
+{
+  "schema": {
+    "type": "struct",
+    "name": "vehicle_telemetry",
+    "fields": [
+      {"field": "vehicle_id",      "type": "string"},
+      {"field": "latitude",        "type": "double"},
+      {"field": "speed_kmh",       "type": "double"},
+      {"field": "battery_level",   "type": "double"},
+      {"field": "engine_temp_c",   "type": "double"},
+      {"field": "road_segment_id", "type": "string"},
+      {"field": "status",          "type": "string"},
+      {"field": "timestamp",       "type": "string"}
+    ]
+  },
+  "payload": {
+    "vehicle_id": "VH-0023",
+    "latitude": 40.7392, "longitude": -73.9876,
+    "speed_kmh": 47.3, "battery_level": 72.4,
+    "engine_temp_c": 88.1, "road_segment_id": "SEG-0047",
+    "status": "active",
+    "timestamp": "2026-04-21T14:22:31+00:00"
+  }
+}
+```
+
+The `value.converter.schemas.enable=true` on the JDBC sink connector reads this envelope to determine column types.
+
+---
+
+## 3. Alerts Processor
+
+**Image:** `alerts-processor/Dockerfile`
+**ECS service:** `urbanmove-prod-alerts-processor`
+**Source:** `alerts-processor/processor.py`
+**Consumer group:** `urbanmove-alerts-processor`
+
+### What It Does
+
+For every telemetry message: (1) updates Redis live cache, (2) evaluates anomaly rules, (3) produces alerts to Kafka.
+
+### Rule Engine
+
+```python
+def evaluate_rules(event) -> list[dict]:
+    alerts = []
+    if speed   > SPEED_LIMIT:       # 80 km/h
+        alerts.append({"alert_type": "speeding",    "severity": "warning"})
+    if temp    > TEMP_LIMIT:        # 100°C
+        alerts.append({"alert_type": "overheating", "severity": "critical"})
+    if battery < LOW_BATTERY_PCT:   # 15%
+        alerts.append({"alert_type": "low_battery", "severity": "warning"})
+    if status  == "maintenance":
+        alerts.append({"alert_type": "maintenance", "severity": "info"})
+    return alerts
+```
+
+### Redis Live Cache
+
+```python
+r.setex(f"fleet:live:{vehicle_id}", 300, json.dumps({
+    "vehicle_id": vid, "latitude": lat, "longitude": lon,
+    "speed_kmh": speed, "status": status,
+    "road_segment_id": segment, "battery_level": battery,
+    "timestamp": ts
+}))
+```
+
+TTL = 300 seconds (5 minutes). If a vehicle stops transmitting, its key expires automatically.
+
+---
+
+## 4. Kafka Connect
+
+**Image:** `config/kafka-connect/Dockerfile`
+**ECS service:** `urbanmove-prod-kafka-connect`
+**Source:** `config/kafka-connect/docker-entrypoint.sh`
+
+### What It Does
+
+Apache Kafka Connect in **distributed mode** with 3 JDBC Sink connectors that stream Kafka data into PostgreSQL automatically.
+
+### Connector Map
+
+| Connector | Source Topic | Target Table |
+|---|---|---|
+| `jdbc-sink-vehicle-events` | `urbanmove.vehicle.telemetry` | `vehicle_events` |
+| `jdbc-sink-alerts` | `urbanmove.alerts` | `alerts` |
+| `jdbc-sink-congestion` | `urbanmove.congestion` | `congestion_snapshots` |
+
+### Startup Sequence (Critical Ordering)
+
+```
+Start connect-distributed.sh in background
+    ↓
+Poll REST API (http://localhost:8083/) — max 120s
+    ↓
+Sleep 90s: wait for Kafka consumer group election
+  (group: urbanmove-connect must elect a leader before
+   accepting POST /connectors without forwarding errors)
+    ↓
+Register 3 connectors via REST API (with retry: 5 attempts, 30s each)
+    ↓
+Wait for process PID
+```
+
+### Why `rest.advertised.host.name` Must Be Container IP
+
+In distributed mode, the elected leader's REST URL is stored in `_connect-configs`. If set to a hostname that doesn't resolve from within the same container (e.g., `kafka-connect`), REST forwarding fails with `UnknownHostException`. Setting it to the container's actual IP guarantees forwarding works.
+
+```bash
+ADVERTISED_HOST=$(hostname -i | awk '{print $1}')   # e.g. 10.0.20.237
+# Written to config BEFORE starting Connect
+echo "rest.advertised.host.name=${ADVERTISED_HOST}" >> connect-distributed.properties
+```
+
+---
+
+## 5. Apache Flink
+
+**Image:** `flink-jobs/Dockerfile`
+**ECS services:** `urbanmove-prod-flink-jm`, `urbanmove-prod-flink-tm`
+**Source:** `flink-jobs/segment_aggregation.sql`
+
+### Architecture
+
+```
+flink-jobmanager  — job scheduling, checkpoint coordination, Web UI (:8081)
+       │ RPC :6123 (Service Connect alias: flink-jm)
+flink-taskmanager — runs operators in 4 task slots, parallelism=2
+```
+
+### Flink SQL Job
+
+1-minute tumbling windows per road segment:
+
+```sql
+CREATE TABLE telemetry (
+    road_segment_id STRING,
+    speed_kmh DOUBLE,
+    event_ts AS TO_TIMESTAMP(`timestamp`, 'yyyy-MM-dd''T''HH:mm:ssXXX'),
+    WATERMARK FOR event_ts AS event_ts - INTERVAL '10' SECOND
+) WITH (
+    'connector' = 'kafka',
+    'topic'     = 'urbanmove.vehicle.telemetry',
+    ...
+);
+
+INSERT INTO segment_aggregates
+SELECT window_start, window_end, road_segment_id AS segment_id,
+       COUNT(DISTINCT vehicle_id) AS vehicle_count,
+       AVG(speed_kmh)             AS avg_speed_kmh
+FROM TABLE(TUMBLE(TABLE telemetry, DESCRIPTOR(event_ts), INTERVAL '1' MINUTE))
+GROUP BY window_start, window_end, road_segment_id;
+```
+
+### Checkpointing
+
+State snapshots to S3 every 60s, EXACTLY_ONCE:
+```
+s3://urbanmove-prod-flink-906615255564/checkpoints/
+```
+
+---
+
+## 6. FastAPI REST Service
+
+**Image:** `api/Dockerfile`
+**ECS service:** `urbanmove-prod-api` (×2 replicas)
+**Source:** `api/main.py`
+**Port:** 8000 (behind ALB)
+
+### Endpoint Summary
+
+| Endpoint | Source | Latency |
+|---|---|---|
+| `GET /health` | PostgreSQL + Redis | ~50ms |
+| `GET /stats/overview` | PostgreSQL + Redis | ~100ms |
+| `GET /fleet/live` | Redis | < 5ms |
+| `GET /fleet/vehicle/{id}` | Redis | < 2ms |
+| `GET /fleet/history/{id}` | PostgreSQL | ~20ms |
+| `GET /congestion/hotspots` | PostgreSQL view | ~30ms |
+| `GET /congestion/segment/{id}` | PostgreSQL | ~20ms |
+| `GET /alerts/recent` | PostgreSQL | ~20ms |
+| `GET /alerts/summary` | PostgreSQL | ~20ms |
+| `POST /route/recommend` | PostgreSQL | ~50ms |
+
+### ALB Health Check
+
+```python
+@app.get("/health")
+def health():
+    # Checks both PostgreSQL and Redis connectivity
+    checks = {"postgres": "ok", "redis": "ok"}  # or "fail: ..."
+    status = "ok" if all(v == "ok" for v in checks.values()) else "degraded"
+    return JSONResponse({"status": status, "checks": checks},
+                        status_code=200 if status == "ok" else 503)
+```
+
+The ALB deregisters a target if `/health` returns non-2xx for 3 consecutive checks (30s interval, 5s timeout).
+
+---
+
+## 7. PostgreSQL (RDS)
+
+**Service:** AWS RDS `db.t3.micro`  
+**Engine:** PostgreSQL 15  
+**Endpoint:** `urbanmove-prod-postgres.cwxaagoc8l9x.us-east-1.rds.amazonaws.com:5432`
+
+### Schema
+
+```sql
+vehicle_events       ← Kafka Connect JDBC sink (every telemetry message)
+alerts               ← Kafka Connect JDBC sink (every alert)
+congestion_snapshots ← Kafka Connect JDBC sink (Flink 1-min window output)
+vehicles             ← Seeded: 50 vehicles (VH-0001 to VH-0050)
+users                ← Seeded: 4 users (admin, operator, driver, passenger)
+trips                ← Empty (for future trip booking feature)
+route_recommendations← API route result cache
+
+-- Views
+vw_live_fleet         DISTINCT ON (vehicle_id) latest event per vehicle
+vw_congestion_hotspots segments with avg_score > 0.5 in last 30 min
+```
+
+### Key Indexes
+
+```sql
+idx_vehicle_events_ts       ON vehicle_events(timestamp DESC)
+idx_vehicle_events_vid      ON vehicle_events(vehicle_id)
+idx_alerts_created          ON alerts(created_at DESC)
+idx_alerts_unresolved       ON alerts(resolved) WHERE resolved = FALSE
+idx_congestion_segment      ON congestion_snapshots(segment_id)
+```
+
+---
+
+## 8. Redis (ElastiCache)
+
+**Service:** ElastiCache `cache.t3.micro`  
+**Engine:** Redis 7  
+**Endpoint:** `urbanmove-prod-redis.dqlq1s.ng.0001.use1.cache.amazonaws.com:6379`  
+**Auth:** None — protected by `redis-sg` security group (VPC-only)
+
+### Key Pattern
+
+```
+fleet:live:{vehicle_id}   → JSON string, TTL=300s
+```
+
+Written by `alerts-processor` on every telemetry message. Read by FastAPI for `/fleet/live` and `/fleet/vehicle/{id}`.
+
+### Configuration
+
+```
+maxmemory:        256mb
+maxmemory-policy: allkeys-lru     (evict LRU on memory pressure)
+appendonly:       yes             (persistence for crash recovery)
+```
+
+With 50 vehicles × ~500 bytes = ~25KB active set, memory is never a concern.
+
+## Table of Contents
+
 - [Vehicle Simulator](#vehicle-simulator)
 - [Apache Kafka (KRaft)](#apache-kafka-kraft)
 - [Kafka Connect](#kafka-connect)

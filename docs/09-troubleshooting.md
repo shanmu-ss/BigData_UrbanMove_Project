@@ -11,7 +11,11 @@
 - [Issue: Kafka task crashes on startup](#issue-kafka-task-crashes-on-startup)
 - [Issue: `no such file or directory` on startup script](#issue-no-such-file-or-directory-on-startup-script)
 - [Issue: alerts-processor DNS lookup failed](#issue-alerts-processor-dns-lookup-failed)
+- [Issue: Kafka Connect crash loop — `cleanup.policy=delete` on `_connect-offsets`](#issue-kafka-connect-crash-loop--cleanuppolicydelete-on-_connect-offsets)
+- [Issue: Kafka topic not created on broker restart — race condition](#issue-kafka-topic-not-created-on-broker-restart--race-condition)
 - [Issue: Kafka Connect connector in FAILED state](#issue-kafka-connect-connector-in-failed-state)
+- [Issue: Simulator crash — `KafkaTimeoutError` for `urbanmove.traffic.events`](#issue-simulator-crash--kafkatimeouterror-for-urbanmovetrafficevents)
+- [Issue: `total_snapshots: 0` — congestion connector reads wrong topic](#issue-total_snapshots-0--congestion-connector-reads-wrong-topic)
 - [Issue: API returns 502 Bad Gateway](#issue-api-returns-502-bad-gateway)
 - [Issue: PostgreSQL connection refused](#issue-postgresql-connection-refused)
 - [Issue: ECS task stuck in PENDING](#issue-ecs-task-stuck-in-pending)
@@ -248,6 +252,262 @@ Expected first line:
 ```
 
 If it shows a different hostname, rebuild the Kafka image as described above.
+
+---
+
+## Issue: Kafka Connect crash loop — `cleanup.policy=delete` on `_connect-offsets`
+
+### Symptoms
+
+- `urbanmove-prod-kafka-connect` repeatedly starts and stops (crash loop)
+- Kafka Connect logs contain:
+  ```
+  ConfigException: Topic '_connect-offsets' supplied via the 'offset.storage.topic'
+  property is required to have 'cleanup.policy=compact'
+  ```
+- `total_events` stops growing; `active_vehicles` drops to 0
+
+### Root Cause
+
+Kafka Connect **requires** `_connect-offsets`, `_connect-configs`, and `_connect-status` to have `cleanup.policy=compact`. If `auto.create.topics.enable=true` is set in the Kafka broker, Kafka may auto-create `_connect-offsets` with the default `cleanup.policy=delete` before `kafka-start.sh` has a chance to create it with the correct policy. Kafka Connect then refuses to start.
+
+**Timeline of failure:**
+1. Kafka task starts with `auto.create.topics.enable=true`
+2. Kafka Connect bootstraps before `kafka-start.sh` finishes creating topics
+3. Kafka auto-creates `_connect-offsets` with `cleanup.policy=delete`
+4. `kafka-start.sh` tries `--create --if-not-exists` but skips the already-existing topic
+5. Kafka Connect starts, reads the topic config, throws `ConfigException`, exits
+
+### Fix
+
+**Step 1 — Check current `KAFKA_AUTO_CREATE_TOPICS` env in the task definition:**
+
+```bash
+aws ecs describe-task-definition \
+  --task-definition urbanmove-prod-kafka \
+  --region us-east-1 \
+  --query "taskDefinition.containerDefinitions[0].environment[?name=='KAFKA_AUTO_CREATE_TOPICS']"
+```
+
+Expected: `"value": "false"`
+
+**Step 2 — If it is `true`, register a new task definition revision with `false`:**
+
+```bash
+# Get current task def JSON
+aws ecs describe-task-definition --task-definition urbanmove-prod-kafka \
+  --region us-east-1 --query taskDefinition > kafka-td.json
+
+# Edit kafka-td.json: change KAFKA_AUTO_CREATE_TOPICS value to "false"
+# Remove fields not accepted by register-task-definition (taskDefinitionArn,
+# revision, status, requiresAttributes, compatibilities, registeredAt, registeredBy)
+
+aws ecs register-task-definition --cli-input-json file://kafka-td.json \
+  --region us-east-1
+
+# Update service to new revision
+aws ecs update-service --cluster urbanmove-prod-cluster \
+  --service urbanmove-prod-kafka \
+  --task-definition urbanmove-prod-kafka:NEW_REVISION \
+  --force-new-deployment --region us-east-1
+```
+
+**Step 3 — Wait ~2 minutes for Kafka to start and create compact topics, then:**
+
+```bash
+# Force restart kafka-connect so it sees the correct topic config
+aws ecs update-service --cluster urbanmove-prod-cluster \
+  --service urbanmove-prod-kafka-connect \
+  --force-new-deployment --region us-east-1
+```
+
+### Prevention
+
+- Always set `KAFKA_AUTO_CREATE_TOPICS=false` in the Kafka task definition
+- Terraform `msk.tf` defines this; ensure it is not overridden manually
+- The `kafka-start.sh` explicitly creates all required topics with the correct cleanup policy
+
+---
+
+## Issue: Kafka topic not created on broker restart — race condition
+
+### Symptoms
+
+- Simulator exits with `KafkaTimeoutError: Failed to update metadata after 60.0 secs`
+- Kafka Connect logs flood with `UNKNOWN_TOPIC_OR_PARTITION` for `urbanmove.vehicle.telemetry`
+- Kafka broker log shows `[kafka-start] Creating: urbanmove.vehicle.telemetry` but **no** subsequent `Created topic urbanmove.vehicle.telemetry.` broker message
+
+### Root Cause
+
+`kafka-start.sh` uses a readiness check (`kafka-topics.sh --list`) to detect when the broker is accepting connections, then immediately runs `kafka-topics.sh --create` for each topic. However, the KRaft controller epoch transition completes slightly **after** the listener socket opens. The very first `--create` command lands in a brief window where the broker rejects it silently (the `|| true` swallows the error).
+
+**Evidence in Kafka logs:**
+
+```
+[kafka-start] Broker is ready
+[kafka-start]  Creating: urbanmove.vehicle.telemetry (partitions=3, replication=1)
+# ← no "Created topic urbanmove.vehicle.telemetry." here
+[kafka-start]  Creating: urbanmove.alerts (partitions=3, replication=1)
+Created topic urbanmove.alerts.   # ← second topic succeeds
+```
+
+The first topic in the list is dropped; all subsequent topics are created successfully.
+
+### Fix Applied (kafka-start.sh v2)
+
+The `kafka-start.sh` script now includes:
+
+1. **5-second stabilisation sleep** after the readiness check passes:
+   ```bash
+   echo "[kafka-start] Broker is ready"
+   sleep 5  # allow KRaft controller epoch to stabilise
+   ```
+
+2. **Per-topic retry loop** (`create_topic()` function, up to 5 retries with 3s backoff):
+   ```bash
+   create_topic() {
+     local MAX_RETRIES=5 ATTEMPT=0
+     until kafka-topics.sh --create --if-not-exists ...; do
+       ATTEMPT=$((ATTEMPT+1))
+       [ $ATTEMPT -ge $MAX_RETRIES ] && return 1
+       sleep 3
+     done
+   }
+   ```
+
+### Recovery After Hitting This Bug
+
+If Kafka is already running with the missing topic, the fastest recovery is to force-restart Kafka (which reformats storage and re-runs `kafka-start.sh`). Then force-restart all consumers:
+
+```bash
+# 1. Rebuild + push updated kafka-start.sh image
+docker build -t 906615255564.dkr.ecr.us-east-1.amazonaws.com/urbanmove-prod/kafka-broker:latest ./kafka-broker
+docker push 906615255564.dkr.ecr.us-east-1.amazonaws.com/urbanmove-prod/kafka-broker:latest
+
+# 2. Force-restart Kafka
+aws ecs update-service --cluster urbanmove-prod-cluster \
+  --service urbanmove-prod-kafka --force-new-deployment --region us-east-1
+
+# 3. Wait ~3 minutes for Kafka to be ready, then restart consumers
+sleep 180
+for SVC in urbanmove-prod-simulator urbanmove-prod-alerts-processor urbanmove-prod-kafka-connect; do
+  aws ecs update-service --cluster urbanmove-prod-cluster \
+    --service $SVC --force-new-deployment --region us-east-1
+done
+```
+
+---
+
+## Issue: Simulator crash — `KafkaTimeoutError` for `urbanmove.traffic.events`
+
+### Symptoms
+
+- Simulator container exits/restarts repeatedly
+- Logs: `KafkaTimeoutError: Failed to update metadata after 60.0 secs`
+- `live_cache_size: 0` (no Redis updates from alerts-processor)
+- `total_events` counter stuck (no new vehicle_events)
+
+### Root Cause
+
+The simulator publishes to **two** Kafka topics:
+1. `urbanmove.vehicle.telemetry` — every tick
+2. `urbanmove.traffic.events` — every 5th tick (congestion snapshot)
+
+With `KAFKA_AUTO_CREATE_TOPICS=false`, if `urbanmove.traffic.events` does not exist on the broker, Kafka responds to the producer's metadata request with `UNKNOWN_TOPIC_OR_PARTITION`. After ~60 seconds of failing metadata refreshes, the KafkaProducer raises `KafkaTimeoutError` and the container crashes.
+
+```
+simulator.send(TRAFFIC_TOPIC)  ← topic doesn't exist
+                               ← Kafka returns UNKNOWN_TOPIC
+                               ← producer retries metadata for 60s
+                               ← KafkaTimeoutError → container crash
+```
+
+### Fix
+
+Add `urbanmove.traffic.events:3:1` to the `KAFKA_CREATE_TOPICS` env var in the Kafka ECS task definition (`aws/terraform/msk.tf`):
+
+```
+urbanmove.vehicle.telemetry:3:1,urbanmove.alerts:3:1,urbanmove.traffic.events:3:1,urbanmove.congestion:3:1,_connect-configs:1:1,_connect-offsets:25:1,_connect-status:5:1
+```
+
+Register a new Kafka task definition revision and redeploy the Kafka service. After Kafka restarts and creates all 7 topics, force-redeploy the simulator.
+
+### Verification
+
+```bash
+# After Kafka restarts, check that all 7 topics exist
+aws logs tail /urbanmove/prod/kafka --follow | grep "verified OK"
+# Should see: urbanmove.traffic.events verified OK
+
+# Then check simulator running
+aws ecs describe-services --cluster urbanmove-prod-cluster \
+  --services urbanmove-prod-simulator \
+  --query "services[0].runningCount"
+# Expected: 1
+```
+
+---
+
+## Issue: `total_snapshots: 0` — congestion connector reads wrong topic
+
+### Symptoms
+
+- `GET /stats/overview` → `total_snapshots: 0`
+- `GET /congestion/hotspots` → empty array, even after hours of data flowing
+- `congestion_snapshots` table in PostgreSQL is always empty
+
+### Root Cause (complete picture)
+
+The data flow for `congestion_snapshots` is:
+
+```
+Simulator → urbanmove.traffic.events → jdbc-sink-congestion → congestion_snapshots
+```
+
+The `congestion_snapshots` table expects fields: `segment_id, timestamp, congestion_score, average_speed_kmh, vehicle_count, incident_detected` — which match exactly what the simulator publishes to `urbanmove.traffic.events`.
+
+The `jdbc-sink-congestion` connector in `docker-entrypoint.sh` was incorrectly set to read from `urbanmove.congestion` (the Flink analytics stream). Flink's output has different fields (`window_start/end, avg_speed_kmh, vehicle_count`) and is missing the `timestamp` column which is `NOT NULL` — causing every insert to fail silently.
+
+Additionally, the Flink SQL source table was reading top-level JSON fields, but the simulator wraps all messages in a Kafka Connect schema envelope `{"schema":{...},"payload":{...}}`. Flink was getting `NULL` for every field and filtering all rows via `WHERE road_segment_id IS NOT NULL`.
+
+### Fix
+
+**1. Fix connector topic** (`config/kafka-connect/docker-entrypoint.sh`):
+```bash
+# jdbc-sink-congestion must read from urbanmove.traffic.events (NOT urbanmove.congestion)
+"topics": "urbanmove.traffic.events",
+```
+
+**2. Fix Flink SQL JSON unwrapping** (`flink-jobs/segment_aggregation.sql`):
+```sql
+-- Define source table with ROW type to unwrap the schema envelope
+CREATE TABLE telemetry_raw (
+    payload ROW<
+        vehicle_id      STRING,
+        road_segment_id STRING,
+        speed_kmh       DOUBLE,
+        ...
+    >,
+    proc_time AS PROCTIME()
+) WITH (...);
+
+-- Access nested fields with payload.field_name
+INSERT INTO segment_aggregates
+SELECT ..., payload.road_segment_id AS segment_id, AVG(payload.speed_kmh) ...
+FROM TABLE(TUMBLE(TABLE telemetry_raw, DESCRIPTOR(proc_time), INTERVAL '1' MINUTE))
+WHERE payload.road_segment_id IS NOT NULL
+GROUP BY window_start, window_end, payload.road_segment_id;
+```
+
+**Architecture note**: `urbanmove.congestion` (Flink output) and `urbanmove.traffic.events` (simulator output) serve different purposes:
+- `urbanmove.traffic.events` → raw per-vehicle congestion events → `congestion_snapshots` table
+- `urbanmove.congestion` → Flink 1-minute window aggregates per segment → real-time analytics stream
+
+After fixing, rebuild kafka-connect and flink images, push to ECR, and redeploy both services.
+
+### Also Check: `urbanmove.traffic.events` topic must exist
+
+With `KAFKA_AUTO_CREATE_TOPICS=false`, this topic must be explicitly created. See the issue above.
 
 ---
 

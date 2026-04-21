@@ -6,6 +6,378 @@
 
 ## Table of Contents
 
+- [End-to-End Flow Overview](#end-to-end-flow-overview)
+- [Path 1: Telemetry Ingestion](#path-1-telemetry-ingestion)
+- [Path 2: Live Fleet Cache](#path-2-live-fleet-cache)
+- [Path 3: Alert Generation](#path-3-alert-generation)
+- [Path 4: Historical Storage (Kafka Connect)](#path-4-historical-storage-kafka-connect)
+- [Path 5: Stream Aggregation (Flink)](#path-5-stream-aggregation-flink)
+- [Path 6: API Read Path](#path-6-api-read-path)
+- [Kafka Topic Deep Dive](#kafka-topic-deep-dive)
+- [Schema Envelope Format](#schema-envelope-format)
+- [Message Flow Timing](#message-flow-timing)
+
+---
+
+## End-to-End Flow Overview
+
+```
+┌────────────────────────────────────────────────────────────────────┐
+│                       DATA FLOW MAP                                │
+│                                                                    │
+│  [Simulator]                                                       │
+│      │ produce: urbanmove.vehicle.telemetry  (schema envelope)     │
+│      │ produce: urbanmove.traffic.events     (schema envelope)     │
+│      ▼                                                             │
+│  [Kafka Broker  kafka:9092]                                        │
+│      │                                                             │
+│      ├──[alerts-processor consumer]──────────────────────────┐    │
+│      │        │ write fleet:live:{id}                         │    │
+│      │        ▼ TTL=300s                                      │    │
+│      │     [Redis ElastiCache]                                │    │
+│      │        │                                               │    │
+│      │        │ produce: urbanmove.alerts                     │    │
+│      │        ▼                                               │    │
+│      │     [Kafka Broker]                                     │    │
+│      │                                                        │    │
+│      ├──[Kafka Connect JDBC Sink]──────────────────────────  │    │
+│      │   jdbc-sink-vehicle-events → vehicle_events table      │    │
+│      │   jdbc-sink-alerts         → alerts table              │    │
+│      │   jdbc-sink-congestion     → congestion_snapshots      │    │
+│      │        ▼                                               │    │
+│      │     [PostgreSQL RDS]  ◄─────────────────────────────── │    │
+│      │                                                        │    │
+│      └──[Flink JM + TM]                                       │    │
+│           reads: urbanmove.vehicle.telemetry                  │    │
+│           1-min tumbling window per road segment              │    │
+│           produce: urbanmove.congestion                       │    │
+│                                                               │    │
+│  [FastAPI ×2 replicas]                                        │    │
+│      reads Redis  → /fleet/live (< 5ms)                       │    │
+│      reads PgSQL  → /alerts /congestion /history (~20ms)      │    │
+│      ALB port 80                                              │    │
+└────────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## Path 1: Telemetry Ingestion
+
+**Latency:** < 50ms end-to-end (simulator → Kafka)
+
+```
+Simulator (Python)
+    │
+    │  kafka-python KafkaProducer
+    │  acks="all", linger_ms=10, batch_size=16384
+    │  key: vehicle_id (string)
+    │  value: JSON schema envelope (see below)
+    │
+    ▼
+Kafka Broker (kafka:9092)
+    Topic: urbanmove.vehicle.telemetry
+    Partitions: 3
+    Partition assignment: hash(vehicle_id) % 3
+    Retention: 72 hours
+    Offset: monotonically increasing per partition
+```
+
+**Rate:** 50 vehicles × 10 events/sec ÷ 50 = 10 messages/sec round-robin
+Each vehicle emits one event per 5-second cycle (tick interval = 100ms, 50 vehicles).
+
+---
+
+## Path 2: Live Fleet Cache
+
+**Latency:** < 2ms (Redis SETEX within VPC)
+
+```
+Kafka message arrives at alerts-processor
+    │
+    │  KafkaConsumer.poll()
+    │  auto_offset_reset="latest"  (only process live events, not historical)
+    │  group_id="urbanmove-alerts-processor"
+    │
+    ▼
+Extract payload from schema envelope:
+    body = msg.value
+    payload = body.get("payload", body)
+    │
+    ▼
+Redis SETEX:
+    key   = "fleet:live:VH-0023"
+    value = JSON(vehicle_id, lat, lon, speed, status, battery, segment, ts)
+    ttl   = 300 seconds
+    │
+    ▼  (5-minute expiry)
+FastAPI GET /fleet/live:
+    keys = redis.keys("fleet:live:*")[:100]
+    for k in keys: redis.get(k) → parse JSON
+    return {"count": 50, "vehicles": [...]}
+```
+
+---
+
+## Path 3: Alert Generation
+
+```
+Same telemetry message in alerts-processor
+    │
+    ▼
+evaluate_rules(payload):
+    speed > 80   → {"alert_type":"speeding",    "severity":"warning"}
+    temp > 100   → {"alert_type":"overheating", "severity":"critical"}
+    battery < 15 → {"alert_type":"low_battery", "severity":"warning"}
+    maintenance  → {"alert_type":"maintenance", "severity":"info"}
+    │
+    ▼  (for each alert generated)
+KafkaProducer.send("urbanmove.alerts",
+    key=vehicle_id,
+    value={"schema": ALERT_SCHEMA, "payload": alert_dict})
+    │
+    ▼
+Kafka Connect JDBC Sink (jdbc-sink-alerts)
+    reads urbanmove.alerts
+    INSERT INTO alerts (alert_type, severity, segment_id, vehicle_id, message)
+    │
+    ▼
+PostgreSQL alerts table
+    │
+    ▼
+FastAPI GET /alerts/recent → returns latest rows
+```
+
+---
+
+## Path 4: Historical Storage (Kafka Connect)
+
+**Throughput:** ~500 rows/sec into `vehicle_events`
+
+```
+Kafka Connect Worker (distributed mode, 1 worker)
+    │
+    ├── Connector: jdbc-sink-vehicle-events
+    │     Consumer group: connect-jdbc-sink-vehicle-events
+    │     reads: urbanmove.vehicle.telemetry
+    │     tasks.max: 2  (2 concurrent task threads)
+    │     insert.mode: insert
+    │     table.name.format: vehicle_events
+    │     fields.whitelist: vehicle_id,timestamp,latitude,longitude,
+    │                        speed_kmh,heading_degrees,road_segment_id,
+    │                        status,passenger_count,battery_level,engine_temp_c
+    │     errors.tolerance: all → bad records → DLQ topic
+    │     │
+    │     ▼
+    │   PostgreSQL: INSERT INTO vehicle_events (...)
+    │
+    ├── Connector: jdbc-sink-alerts
+    │     reads: urbanmove.alerts
+    │     table: alerts
+    │
+    └── Connector: jdbc-sink-congestion
+          reads: urbanmove.traffic.events      ← simulator raw congestion events
+          table: congestion_snapshots
+          fields: segment_id,timestamp,congestion_score,
+                  average_speed_kmh,vehicle_count,incident_detected
+          NOTE: urbanmove.congestion is the Flink analytics stream;
+                it is NOT the source for congestion_snapshots.
+```
+
+### Connector Offset Tracking
+
+```
+Kafka Connect uses _connect-offsets (25 partitions, compact) to track
+each connector's position in each topic partition:
+
+Key:   ["jdbc-sink-vehicle-events", {"kafka_topic":"urbanmove.vehicle.telemetry","kafka_partition":0}]
+Value: {"kafka_offset": 12345}
+
+On restart: Connect reads these offsets and resumes from where it left off.
+This is why cleanup.policy=compact is required — offsets must never be deleted.
+```
+
+---
+
+## Path 5: Stream Aggregation (Flink)
+
+```
+Flink JobManager submits SQL job to TaskManager
+
+TaskManager runs 2 operators in parallel (parallelism=2):
+  ┌─── Source operator ───────────────────────────────────────┐
+  │ Reads: urbanmove.vehicle.telemetry                        │
+  │ Format: JSON with schema envelope {schema:{},payload:{}}  │
+  │ Table definition: payload ROW<vehicle_id, speed_kmh, ..> │
+  │ Startup: latest-offset (doesn't reprocess old events)    │
+  │ Time attr: proc_time AS PROCTIME() (processing time)     │
+  └────────────────────────────────┬──────────────────────────┘
+                                   │
+  ┌─── Window operator ────────────▼──────────────────────────┐
+  │ TUMBLE(proc_time, INTERVAL '1' MINUTE)                    │
+  │ GROUP BY window_start, window_end, payload.road_segment_id│
+  │ COUNT(DISTINCT payload.vehicle_id)                        │
+  │ AVG/MIN/MAX(payload.speed_kmh)                            │
+  │ Window emits 1 minute after first message arrives         │
+  └────────────────────────────────┬──────────────────────────┘
+                                   │
+  ┌─── Sink operator ──────────────▼──────────────────────────┐
+  │ Writes: urbanmove.congestion  (Flink analytics stream)    │
+  │ Format: JSON                                              │
+  │ Partitioner: round-robin                                  │
+  └───────────────────────────────────────────────────────────┘
+
+Checkpoint every 60s → s3://urbanmove-prod-flink-906615255564/checkpoints/
+```
+
+---
+
+## Path 6: API Read Path
+
+### `/fleet/live` (Redis, fastest path)
+
+```
+Client GET /fleet/live
+    │ HTTP → ALB → API replica (round-robin)
+    │
+    ▼
+r.keys("fleet:live:*")          # SCAN for all live vehicle keys
+    → ["fleet:live:VH-0001", ..., "fleet:live:VH-0050"]
+
+for k in keys:
+    r.get(k)                    # bulk GET (could be optimized to MGET)
+    → JSON string
+
+return {"count": 50, "vehicles": [...50 dicts...]}
+
+Latency: < 5ms (all within VPC, Redis in-memory)
+```
+
+### `/stats/overview` (PostgreSQL, analytics path)
+
+```sql
+SELECT COUNT(*) AS total_events       FROM vehicle_events;          -- ~57k
+SELECT COUNT(*) AS total_snapshots    FROM congestion_snapshots;
+SELECT COUNT(DISTINCT vehicle_id)     FROM vehicle_events
+  WHERE timestamp::timestamptz > NOW() - INTERVAL '5 minutes';      -- active
+SELECT COUNT(*) AS alerts_last_hour   FROM alerts
+  WHERE created_at > NOW() - INTERVAL '1 hour';
+SELECT COUNT(*) AS hotspots           FROM vw_congestion_hotspots;
+```
+
+Plus `len(redis.keys("fleet:live:*"))` for live_cache_size.
+
+---
+
+## Kafka Topic Deep Dive
+
+### Topic Inventory (7 topics total)
+
+| Topic | Partitions | Cleanup | Producer | Consumer |
+|---|---|---|---|---|
+| `urbanmove.vehicle.telemetry` | 3 | delete | Simulator (every tick) | alerts-processor, jdbc-sink-vehicle-events, Flink |
+| `urbanmove.traffic.events` | 3 | delete | Simulator (every 5th tick) | jdbc-sink-congestion |
+| `urbanmove.alerts` | 3 | delete | alerts-processor | jdbc-sink-alerts |
+| `urbanmove.congestion` | 3 | delete | Flink | (analytics stream, no DB sink) |
+| `_connect-configs` | 1 | **compact** | Kafka Connect internal | Kafka Connect internal |
+| `_connect-offsets` | 25 | **compact** | Kafka Connect internal | Kafka Connect internal |
+| `_connect-status` | 5 | **compact** | Kafka Connect internal | Kafka Connect internal |
+
+> **Why `urbanmove.traffic.events` matters:** The simulator produces to this topic every 5th tick with raw per-vehicle congestion data (`congestion_score, average_speed_kmh, vehicle_count, incident_detected`). With `KAFKA_AUTO_CREATE_TOPICS=false`, if this topic is missing, the producer's metadata request fails → `KafkaTimeoutError` → container crash.
+
+### Partition Assignment Strategy
+
+```
+Simulator: key=vehicle_id → murmur2 hash → partition 0, 1, or 2
+  VH-0001 → partition 0
+  VH-0002 → partition 1
+  ...
+  (same vehicle always goes to same partition)
+
+alerts-processor: key=vehicle_id → same partition → ordered per vehicle
+kafka-connect: distributes tasks across partitions (tasks.max=2)
+```
+
+### Consumer Group Isolation
+
+```
+Topic: urbanmove.vehicle.telemetry
+  Consumer group A: urbanmove-alerts-processor         → independent offset
+  Consumer group B: connect-jdbc-sink-vehicle-events   → independent offset
+  Consumer group C: flink-segment-agg                  → independent offset
+
+Topic: urbanmove.traffic.events
+  Consumer group D: connect-jdbc-sink-congestion       → independent offset
+
+All groups receive every message on their subscribed topic independently.
+```
+
+---
+
+## Schema Envelope Format
+
+The Kafka Connect `JsonConverter` with `schemas.enable=true` expects this exact format:
+
+```json
+{
+  "schema": {
+    "type": "struct",
+    "name": "vehicle_telemetry",
+    "optional": false,
+    "fields": [
+      {"field": "vehicle_id",      "type": "string",  "optional": false},
+      {"field": "latitude",        "type": "double",  "optional": true},
+      {"field": "longitude",       "type": "double",  "optional": true},
+      {"field": "speed_kmh",       "type": "double",  "optional": true},
+      {"field": "battery_level",   "type": "double",  "optional": true},
+      {"field": "engine_temp_c",   "type": "double",  "optional": true},
+      {"field": "road_segment_id", "type": "string",  "optional": true},
+      {"field": "status",          "type": "string",  "optional": true},
+      {"field": "timestamp",       "type": "string",  "optional": false},
+      {"field": "passenger_count", "type": "int32",   "optional": true},
+      {"field": "heading_degrees", "type": "double",  "optional": true}
+    ]
+  },
+  "payload": {
+    "vehicle_id": "VH-0023",
+    "latitude": 40.7392,
+    "longitude": -73.9876,
+    "speed_kmh": 47.3,
+    "battery_level": 72.4,
+    "engine_temp_c": 88.1,
+    "road_segment_id": "SEG-0047",
+    "status": "active",
+    "timestamp": "2026-04-21T14:22:31+00:00",
+    "passenger_count": 2,
+    "heading_degrees": 145.7
+  }
+}
+```
+
+The `fields.whitelist` in the connector config ensures only the listed fields are inserted into PostgreSQL, even if the payload has additional fields.
+
+---
+
+## Message Flow Timing
+
+```
+Event Timeline (1 vehicle event):
+T+0ms    Simulator creates telemetry_event() dict
+T+5ms    KafkaProducer.send() — batched with linger_ms=10
+T+15ms   Message arrives at Kafka broker, partition assigned
+T+16ms   alerts-processor polls (auto_commit_interval=5s)
+T+20ms   Redis SETEX — live cache updated
+T+22ms   Alert produced to urbanmove.alerts (if triggered)
+T+100ms  Kafka Connect polls telemetry topic (offset.flush.interval=10s)
+T+200ms  PostgreSQL INSERT via JDBC batch
+T+10s    Kafka Connect flushes offset to _connect-offsets
+
+At T+22ms: /fleet/live already reflects the update (Redis).
+At T+200ms: /fleet/history/{id} shows the event (PostgreSQL).
+At T+60s: Flink outputs 1-minute window aggregate to congestion topic.
+```
+
+## Table of Contents
+
 - [Pipeline Overview](#pipeline-overview)
 - [Message Lifecycle](#message-lifecycle)
 - [Kafka Topics Deep Dive](#kafka-topics-deep-dive)

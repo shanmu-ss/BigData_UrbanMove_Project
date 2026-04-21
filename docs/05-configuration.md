@@ -6,6 +6,334 @@
 
 ## Table of Contents
 
+- [Environment Variables by Service](#environment-variables-by-service)
+- [Terraform Input Variables](#terraform-input-variables)
+- [Kafka Broker Configuration](#kafka-broker-configuration)
+- [Kafka Connect Configuration](#kafka-connect-configuration)
+- [Redis Configuration](#redis-configuration)
+- [PostgreSQL Configuration](#postgresql-configuration)
+- [Flink Properties](#flink-properties)
+- [Docker Compose Local Overrides](#docker-compose-local-overrides)
+
+---
+
+## Environment Variables by Service
+
+### Kafka Broker (`kafka-broker/kafka-start.sh`)
+
+| Variable | Default | Description |
+|---|---|---|
+| `KAFKA_NODE_ID` | `1` | Broker and controller node ID |
+| `KAFKA_PROCESS_ROLES` | `broker,controller` | KRaft combined mode |
+| `KAFKA_CONTROLLER_QUORUM_VOTERS` | `1@localhost:9093` | Single-node raft |
+| `KAFKA_LISTENERS` | `PLAINTEXT://:9092,CONTROLLER://:9093` | Bind addresses |
+| `KAFKA_LISTENER_SECURITY_PROTOCOL_MAP` | `PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT` | Protocol map |
+| `KAFKA_CONTROLLER_LISTENER_NAMES` | `CONTROLLER` | Controller listener |
+| `KAFKA_AUTO_CREATE_TOPICS` | `false` | **Must be false** — topics created by script with correct policies |
+| `KAFKA_DEFAULT_REPLICATION_FACTOR` | `1` | Single broker = RF 1 |
+| `KAFKA_MIN_INSYNC_REPLICAS` | `1` | Minimum replicas for produce ACK |
+| `KAFKA_NUM_PARTITIONS` | `3` | Default partitions per topic |
+| `KAFKA_LOG_RETENTION_HOURS` | `72` | Message retention (3 days) |
+| `KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR` | `1` | `__consumer_offsets` RF |
+| `KAFKA_CREATE_TOPICS` | `urbanmove.vehicle.telemetry:3:1,...` | Comma-separated `name:partitions:RF` |
+
+### Vehicle Simulator (`simulator/vehicle_simulator.py`)
+
+| Variable | Default | Description |
+|---|---|---|
+| `KAFKA_BOOTSTRAP_SERVERS` | `localhost:9092` | Kafka broker(s) |
+| `VEHICLES_COUNT` | `50` | Number of simulated vehicles |
+| `EVENTS_PER_SECOND` | `10` | Kafka produce rate |
+| `CITY_LAT` | `40.7128` | City center latitude (NYC default) |
+| `CITY_LON` | `-74.0060` | City center longitude |
+
+### Alerts Processor (`alerts-processor/processor.py`)
+
+| Variable | Default | Description |
+|---|---|---|
+| `KAFKA_BOOTSTRAP_SERVERS` | `kafka:29092` | Kafka broker |
+| `REDIS_HOST` | `redis` | Redis hostname |
+| `REDIS_PORT` | `6379` | Redis port |
+| `REDIS_PASSWORD` | — | Redis auth (empty = no auth) |
+| `SPEED_LIMIT_KMH` | `80` | Speeding threshold |
+| `TEMP_LIMIT_C` | `100` | Overheating threshold |
+| `LOW_BATTERY_PCT` | `15` | Low battery threshold |
+
+### Kafka Connect (`config/kafka-connect/docker-entrypoint.sh`)
+
+| Variable | Default | Description |
+|---|---|---|
+| `KAFKA_CONNECT_BOOTSTRAP_SERVERS` | `kafka:9092` | Kafka broker for Connect |
+| `KAFKA_CONNECT_GROUP_ID` | `urbanmove-connect` | Worker consumer group |
+| `KAFKA_CONNECT_KEY_CONVERTER` | `StringConverter` | Key deserialization |
+| `KAFKA_CONNECT_VALUE_CONVERTER` | `JsonConverter` | Value deserialization |
+| `KAFKA_CONNECT_VALUE_CONVERTER_SCHEMAS_ENABLE` | `false` | Schema envelope (set true in connector config) |
+| `KAFKA_CONNECT_PLUGIN_PATH` | `/opt/kafka/plugins` | JDBC connector location |
+| `KAFKA_CONNECT_REST_PORT` | `8083` | REST API port |
+| `POSTGRES_HOST` | `localhost` | RDS endpoint |
+| `POSTGRES_PORT` | `5432` | PostgreSQL port |
+| `POSTGRES_DB` | `urbanmove_db` | Database name |
+| `POSTGRES_USER` | `urbanmove` | Database user |
+| `POSTGRES_PASSWORD` | — | Injected from Secrets Manager |
+
+### FastAPI (`api/main.py`)
+
+| Variable | Default | Description |
+|---|---|---|
+| `POSTGRES_HOST` | `postgres` | RDS / Docker Compose hostname |
+| `POSTGRES_PORT` | `5432` | PostgreSQL port |
+| `POSTGRES_USER` | `urbanmove` | Database user |
+| `POSTGRES_PASSWORD` | `urbanmove` | From Secrets Manager on AWS |
+| `POSTGRES_DB` | `urbanmove_db` | Database name |
+| `REDIS_HOST` | `redis` | ElastiCache / Docker hostname |
+| `REDIS_PORT` | `6379` | Redis port |
+| `REDIS_PASSWORD` | — | Optional auth token |
+
+---
+
+## Terraform Input Variables
+
+All variables are in `aws/terraform/variables.tf`. Override in `terraform.tfvars`.
+
+### Core
+
+| Variable | Default | Description |
+|---|---|---|
+| `aws_region` | `us-east-1` | AWS region for all resources |
+| `environment` | `dev` | Environment tag (`dev` or `prod`) |
+| `vpc_cidr` | `10.0.0.0/16` | VPC CIDR block |
+| `public_subnet_cidrs` | `["10.0.1.0/24","10.0.2.0/24"]` | Public subnets |
+| `private_subnet_cidrs` | `["10.0.10.0/24","10.0.20.0/24"]` | Private subnets |
+
+### Database
+
+| Variable | Default | Description |
+|---|---|---|
+| `db_instance_class` | `db.t3.micro` | RDS instance type |
+| `db_name` | `urbanmove_db` | PostgreSQL database name |
+| `db_username` | `urbanmove` | Master username |
+
+### Cache
+
+| Variable | Default | Description |
+|---|---|---|
+| `redis_node_type` | `cache.t3.micro` | ElastiCache node type |
+
+### ECS Task Sizing
+
+| Variable | Default | Description |
+|---|---|---|
+| `api_cpu` | `512` | API task CPU (0.5 vCPU) |
+| `api_memory` | `1024` | API task memory (1 GB) |
+| `worker_cpu` | `512` | Simulator / alerts-processor CPU |
+| `worker_memory` | `1024` | Simulator / alerts-processor memory |
+| `connect_cpu` | `1024` | Kafka Connect CPU (1 vCPU) |
+| `connect_memory` | `2048` | Kafka Connect memory (2 GB) |
+| `flink_jm_cpu` | `1024` | Flink JobManager CPU |
+| `flink_jm_memory` | `2048` | Flink JobManager memory |
+| `flink_tm_cpu` | `1024` | Flink TaskManager CPU |
+| `flink_tm_memory` | `2048` | Flink TaskManager memory |
+
+### Simulator
+
+| Variable | Default | Description |
+|---|---|---|
+| `simulator_vehicles` | `50` | Number of simulated vehicles |
+| `simulator_events_per_sec` | `10` | Events per second |
+| `city_lat` | `40.7128` | City latitude (NYC) |
+| `city_lon` | `-74.0060` | City longitude |
+
+---
+
+## Kafka Broker Configuration
+
+The full `server.properties` generated by `kafka-start.sh`:
+
+```properties
+node.id=1
+process.roles=broker,controller
+controller.quorum.voters=1@localhost:9093
+
+# Listeners
+listeners=PLAINTEXT://:9092,CONTROLLER://:9093
+advertised.listeners=PLAINTEXT://kafka:9092           # ECS Service Connect alias
+listener.security.protocol.map=PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT
+controller.listener.names=CONTROLLER
+inter.broker.listener.name=PLAINTEXT
+
+# Storage
+log.dirs=/opt/kafka/logs
+log.retention.hours=72
+log.segment.bytes=1073741824
+
+# Topics
+auto.create.topics.enable=false                       # controlled creation
+default.replication.factor=1
+min.insync.replicas=1
+num.partitions=3
+offsets.topic.replication.factor=1
+group.initial.rebalance.delay.ms=0
+transaction.state.log.replication.factor=1
+transaction.state.log.min.isr=1
+```
+
+---
+
+## Kafka Connect Configuration
+
+Generated by `docker-entrypoint.sh`:
+
+```properties
+bootstrap.servers=kafka:9092
+group.id=urbanmove-connect
+
+# Converters
+key.converter=org.apache.kafka.connect.storage.StringConverter
+value.converter=org.apache.kafka.connect.json.JsonConverter
+value.converter.schemas.enable=false        # connector-level override to true
+
+# REST
+rest.host.name=0.0.0.0
+rest.port=8083
+rest.advertised.host.name=10.0.20.237       # container IP (set dynamically)
+rest.advertised.port=8083
+
+# Internal topics
+config.storage.topic=_connect-configs
+offset.storage.topic=_connect-offsets
+status.storage.topic=_connect-status
+config.storage.replication.factor=1
+offset.storage.replication.factor=1
+status.storage.replication.factor=1
+
+# Performance
+offset.flush.interval.ms=10000             # flush offsets every 10s
+plugin.path=/opt/kafka/plugins
+```
+
+---
+
+## Redis Configuration
+
+ElastiCache is configured via Terraform (`aws/terraform/elasticache.tf`):
+
+```hcl
+resource "aws_elasticache_replication_group" "redis" {
+  replication_group_id = "${local.name_prefix}-redis"
+  description          = "UrbanMove live fleet cache"
+  node_type            = var.redis_node_type          # cache.t3.micro
+  num_cache_clusters   = 1                            # single node
+  engine_version       = "7.0"
+  port                 = 6379
+
+  # No auth_token — secured by security group within VPC
+  transit_encryption_enabled = false
+  at_rest_encryption_enabled = true
+}
+```
+
+Redis server parameters via parameter group:
+
+```
+maxmemory             256mb
+maxmemory-policy      allkeys-lru    # evict LRU keys on memory pressure
+appendonly            yes            # AOF persistence
+notify-keyspace-events ""           # no keyspace notifications (saves CPU)
+```
+
+---
+
+## PostgreSQL Configuration
+
+```hcl
+resource "aws_db_instance" "postgres" {
+  engine                  = "postgres"
+  engine_version          = "15"
+  instance_class          = "db.t3.micro"
+  allocated_storage       = 20      # GB (auto-scales to 100)
+  max_allocated_storage   = 100
+  storage_type            = "gp3"
+  storage_encrypted       = true    # AES-256
+
+  backup_retention_period = 0       # disabled for cost (enable in production)
+  skip_final_snapshot     = true
+  deletion_protection     = false
+  publicly_accessible     = false   # private subnet only
+}
+```
+
+Parameter group:
+```
+shared_preload_libraries     = pg_stat_statements
+log_connections              = 1
+log_min_duration_statement   = 1000   # log slow queries (> 1s)
+```
+
+---
+
+## Flink Properties
+
+Set via `FLINK_PROPERTIES` environment variable in ECS task definition:
+
+### JobManager
+```yaml
+jobmanager.rpc.address: flink-jm      # Service Connect DNS name
+jobmanager.memory.process.size: 1600m
+taskmanager.memory.process.size: 1728m
+parallelism.default: 2
+
+state.backend: filesystem
+state.checkpoints.dir: s3://urbanmove-prod-flink-906615255564/checkpoints
+execution.checkpointing.interval: 60000     # 1 minute
+execution.checkpointing.mode: EXACTLY_ONCE
+s3.endpoint: s3.amazonaws.com
+s3.path.style.access: false
+```
+
+### TaskManager
+```yaml
+jobmanager.rpc.address: flink-jm
+taskmanager.memory.process.size: 1728m
+taskmanager.numberOfTaskSlots: 4
+parallelism.default: 2
+
+state.backend: filesystem
+state.checkpoints.dir: s3://urbanmove-prod-flink-906615255564/checkpoints
+```
+
+---
+
+## Docker Compose Local Overrides
+
+Local environment uses `.env` file:
+
+```bash
+# .env (local development overrides)
+POSTGRES_USER=urbanmove
+POSTGRES_PASSWORD=urbanmove_secret
+POSTGRES_DB=urbanmove_db
+REDIS_PASSWORD=urbanmove_redis
+GRAFANA_USER=admin
+GRAFANA_PASSWORD=urbanmove_grafana
+VEHICLES_COUNT=50
+EVENTS_PER_SECOND=10
+CITY_LAT=40.7128
+CITY_LON=-74.0060
+```
+
+Key differences vs AWS:
+
+| Setting | Local (Docker Compose) | AWS (ECS) |
+|---|---|---|
+| Kafka bootstrap | `kafka:29092` | `kafka:9092` (Service Connect) |
+| Kafka listener | 3 listeners (PLAINTEXT/EXTERNAL/CONTROLLER) | 2 listeners |
+| DB password | `.env` file | Secrets Manager |
+| Redis password | `.env` file | None (security group) |
+| Flink checkpoints | Local volume | S3 bucket |
+| Monitoring | Prometheus + Grafana | CloudWatch |
+
+## Table of Contents
+
 - [Terraform Variables](#terraform-variables)
 - [ECS Environment Variables per Service](#ecs-environment-variables-per-service)
 - [Kafka Broker Configuration](#kafka-broker-configuration)

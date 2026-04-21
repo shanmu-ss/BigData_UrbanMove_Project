@@ -165,12 +165,17 @@ register_connector "jdbc-sink-alerts" "{
 }"
 
 # ---- Congestion Sink ----
+# Reads from urbanmove.traffic.events (simulator raw congestion events).
+# Field names match the congestion_snapshots table exactly:
+#   segment_id, timestamp, congestion_score, average_speed_kmh, vehicle_count, incident_detected
+# NOTE: urbanmove.congestion is Flink's aggregated analytics stream — it has
+# different fields (window_start/end, avg_speed_kmh) and is NOT sunk here.
 register_connector "jdbc-sink-congestion" "{
   \"name\": \"jdbc-sink-congestion\",
   \"config\": {
     \"connector.class\": \"io.confluent.connect.jdbc.JdbcSinkConnector\",
     \"tasks.max\": \"1\",
-    \"topics\": \"urbanmove.congestion\",
+    \"topics\": \"urbanmove.traffic.events\",
     \"connection.url\": \"${JDBC_URL}\",
     \"connection.user\": \"${DB_USER}\",
     \"connection.password\": \"${DB_PASS}\",
@@ -184,7 +189,9 @@ register_connector "jdbc-sink-congestion" "{
     \"value.converter\": \"org.apache.kafka.connect.json.JsonConverter\",
     \"value.converter.schemas.enable\": \"true\",
     \"errors.tolerance\": \"all\",
-    \"errors.log.enable\": \"true\"
+    \"errors.log.enable\": \"true\",
+    \"errors.deadletterqueue.topic.name\": \"urbanmove.dlq.traffic-events\",
+    \"errors.deadletterqueue.topic.replication.factor\": \"1\"
   }
 }"
 

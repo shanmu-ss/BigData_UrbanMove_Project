@@ -39,9 +39,12 @@ RUN apk add --no-cache curl
 RUN mkdir -p /opt/kafka/plugins
 COPY --from=downloader /downloads /opt/kafka/plugins/
 
-# Copy entrypoint that generates config from env vars
+# Copy entrypoint that generates config from env vars.
+# Strip Windows CRLF line endings (sed -i 's/\r//') so the shebang
+# is interpreted correctly on the Alpine-based image.
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
-RUN chmod +x /usr/local/bin/docker-entrypoint.sh
+RUN sed -i 's/\r//' /usr/local/bin/docker-entrypoint.sh \
+    && chmod +x /usr/local/bin/docker-entrypoint.sh
 
 # Fix permissions
 RUN chown -R appuser:appuser /opt/kafka/plugins

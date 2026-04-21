@@ -299,7 +299,8 @@ resource "aws_ecs_task_definition" "flink_jm" {
     command   = ["jobmanager"]
     portMappings = [
       { name = "jobmanager-rpc", containerPort = 6123, protocol = "tcp" },
-      { name = "jobmanager-ui",  containerPort = 8081, protocol = "tcp" }
+      { name = "jobmanager-ui",  containerPort = 8081, protocol = "tcp" },
+      { name = "blob-server",    containerPort = 6124, protocol = "tcp" }
     ]
     environment = [
       { name = "FLINK_PROPERTIES", value = join("\n", [
@@ -307,12 +308,8 @@ resource "aws_ecs_task_definition" "flink_jm" {
         "jobmanager.memory.process.size: 1600m",
         "taskmanager.memory.process.size: 1728m",
         "parallelism.default: 2",
-        "state.backend: filesystem",
-        "state.checkpoints.dir: s3://${aws_s3_bucket.flink.bucket}/checkpoints",
-        "execution.checkpointing.interval: 60000",
-        "execution.checkpointing.mode: EXACTLY_ONCE",
-        "s3.endpoint: s3.amazonaws.com",
-        "s3.path.style.access: false"
+        "state.backend: hashmap",
+        "execution.checkpointing.enabled: false"
       ]) }
     ]
     logConfiguration = local.log_config["flink-jm"]
@@ -335,10 +332,21 @@ resource "aws_ecs_service" "flink_jm" {
   service_connect_configuration {
     enabled   = true
     namespace = aws_service_discovery_private_dns_namespace.main.arn
+    # jobmanager-rpc: Pekko RPC and REST UI access from TM and other services
     service {
       port_name = "jobmanager-rpc"
       client_alias {
         port     = 6123
+        dns_name = "flink-jm"
+      }
+    }
+    # blob-server: Flink BLOB server — TMs download job JARs via this port.
+    # Must be registered in Service Connect so flink-jm:6124 routes correctly;
+    # without it the SC proxy drops the connection (port 6124 not registered).
+    service {
+      port_name = "blob-server"
+      client_alias {
+        port     = 6124
         dns_name = "flink-jm"
       }
     }
@@ -370,8 +378,8 @@ resource "aws_ecs_task_definition" "flink_tm" {
         "taskmanager.memory.process.size: 1728m",
         "taskmanager.numberOfTaskSlots: 4",
         "parallelism.default: 2",
-        "state.backend: filesystem",
-        "state.checkpoints.dir: s3://${aws_s3_bucket.flink.bucket}/checkpoints"
+        "state.backend: hashmap",
+        "execution.checkpointing.enabled: false"
       ]) }
     ]
     logConfiguration = local.log_config["flink-tm"]

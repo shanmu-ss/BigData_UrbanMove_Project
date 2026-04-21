@@ -6,6 +6,268 @@
 
 ## Table of Contents
 
+- [Observability Stack Overview](#observability-stack-overview)
+- [CloudWatch Log Groups](#cloudwatch-log-groups)
+- [CloudWatch Dashboard](#cloudwatch-dashboard)
+- [CloudWatch Alarms (18 total)](#cloudwatch-alarms)
+- [SNS Notifications](#sns-notifications)
+- [Local Monitoring (Prometheus + Grafana)](#local-monitoring)
+- [Key Diagnostic Commands](#key-diagnostic-commands)
+
+---
+
+## Observability Stack Overview
+
+```
+                    ┌──────────────────────────────────────────┐
+                    │         AWS CloudWatch                    │
+                    │                                          │
+ECS containers  ──▶ │  Log Groups (8)    Metrics (auto)        │
+                    │       │                  │               │
+                    │       ▼                  ▼               │
+                    │  Log Streams        Alarms (18)          │
+                    │       │                  │               │
+                    │       ▼                  ▼               │
+                    │  Dashboard         SNS Topic             │
+                    │  urbanmove-prod-   urbanmove-prod-       │
+                    │  overview          alerts                │
+                    └──────────────────────────────────────────┘
+
+Local (Docker Compose only):
+  Prometheus (:9090) ← scrapes /metrics endpoints
+  Grafana    (:3000) ← visualizes Prometheus data
+```
+
+---
+
+## CloudWatch Log Groups
+
+Every ECS service logs to a dedicated CloudWatch Log Group. Retention: 14 days.
+
+| Log Group | Service | Prefix |
+|---|---|---|
+| `/urbanmove/prod/ecs/kafka` | Kafka broker | `kafka` |
+| `/urbanmove/prod/ecs/simulator` | Vehicle simulator | `simulator` |
+| `/urbanmove/prod/ecs/alerts-processor` | Alerts processor | `alerts-processor` |
+| `/urbanmove/prod/ecs/api` | FastAPI REST | `api` |
+| `/urbanmove/prod/ecs/kafka-connect` | Kafka Connect | `kafka-connect` |
+| `/urbanmove/prod/ecs/flink-jm` | Flink JobManager | `flink-jm` |
+| `/urbanmove/prod/ecs/flink-tm` | Flink TaskManager | `flink-tm` |
+| `/urbanmove/prod/kafka` | Kafka internal | `kafka` |
+
+### Log Stream Naming
+
+```
+{service-name}/{container-name}/{task-id}
+Example: kafka-connect/kafka-connect/daf3c1c128674b2b8b9592f67885b436
+```
+
+Each ECS task restart creates a NEW log stream (task ID changes). Check recent streams to find the current task:
+
+```bash
+aws logs describe-log-streams \
+  --log-group-name /urbanmove/prod/ecs/kafka-connect \
+  --order-by LastEventTime --descending --max-items 3 \
+  --region us-east-1 \
+  --query "logStreams[*].{name:logStreamName,last:lastEventTimestamp}"
+```
+
+### Live Log Tailing
+
+```bash
+# Tail any service (Ctrl+C to stop)
+aws logs tail /urbanmove/prod/ecs/api              --follow --region us-east-1
+aws logs tail /urbanmove/prod/ecs/alerts-processor --follow --region us-east-1
+aws logs tail /urbanmove/prod/kafka                --follow --region us-east-1
+aws logs tail /urbanmove/prod/ecs/kafka-connect    --follow --region us-east-1
+```
+
+---
+
+## CloudWatch Dashboard
+
+Dashboard name: `urbanmove-prod-overview`
+
+Accessible at: [AWS Console → CloudWatch → Dashboards](https://console.aws.amazon.com/cloudwatch/home?region=us-east-1#dashboards:)
+
+The dashboard (defined in `aws/terraform/cloudwatch.tf`) contains widgets for:
+
+- **ECS Task Counts** — running count per service
+- **ALB Request Metrics** — RequestCount, HTTPCode_Target_4XX, HTTPCode_Target_5XX
+- **ALB Latency** — TargetResponseTime p50/p95
+- **RDS Metrics** — CPUUtilization, DatabaseConnections, FreeStorageSpace
+- **Redis Metrics** — CurrConnections, CacheHits, CacheMisses, BytesUsedForCache
+- **ECS CPU** — CPU utilization per service
+
+---
+
+## CloudWatch Alarms
+
+18 alarms managed by Terraform in `aws/terraform/monitoring.tf`.
+
+### ALB Alarms
+
+| Alarm | Metric | Threshold | Action |
+|---|---|---|---|
+| `alb-5xx-high` | HTTPCode_ELB_5XX_Count | > 10 in 5 min | SNS notify |
+| `alb-latency-high` | TargetResponseTime | > 2s average | SNS notify |
+| `alb-unhealthy-hosts` | UnHealthyHostCount | ≥ 1 | SNS notify |
+
+### ECS Service Alarms (per service: simulator, api, alerts-processor, kafka, kafka-connect)
+
+| Alarm | Metric | Threshold | Action |
+|---|---|---|---|
+| `ecs-{svc}-cpu-high` | CPUUtilization | > 80% | SNS notify |
+| `ecs-{svc}-tasks-low` | RunningTaskCount | < desired | SNS notify |
+
+### RDS Alarms
+
+| Alarm | Metric | Threshold |
+|---|---|---|
+| `rds-cpu-high` | CPUUtilization | > 80% |
+| `rds-connections-high` | DatabaseConnections | > 80 |
+| `rds-storage-low` | FreeStorageSpace | < 2GB |
+
+### Redis Alarms
+
+| Alarm | Metric | Threshold |
+|---|---|---|
+| `redis-cpu-high` | EngineCPUUtilization | > 80% |
+| `redis-memory-high` | DatabaseMemoryUsagePercentage | > 80% |
+
+### Checking Alarm States
+
+```bash
+# All alarms with current state
+aws cloudwatch describe-alarms \
+  --alarm-name-prefix urbanmove-prod \
+  --region us-east-1 \
+  --query "MetricAlarms[*].{name:AlarmName,state:StateValue}" \
+  --output table
+
+# Only alarms in ALARM state (should be empty when healthy)
+aws cloudwatch describe-alarms \
+  --alarm-name-prefix urbanmove-prod \
+  --state-value ALARM \
+  --region us-east-1 \
+  --query "MetricAlarms[*].AlarmName"
+```
+
+### Current Alarm States
+
+As of last validation:
+- **OK:** alb-5xx-high, alb-latency-high, alb-unhealthy-hosts, ecs-*-cpu-high (all)
+- **INSUFFICIENT_DATA:** Most ECS task count and RDS/Redis alarms (not enough metric data points yet)
+- **ALARM:** None ✅
+
+`INSUFFICIENT_DATA` is normal for new deployments — alarms need 1–3 metric data points to transition to OK.
+
+---
+
+## SNS Notifications
+
+SNS topic: `urbanmove-prod-alerts`
+
+Any alarm transitioning to `ALARM` state publishes a message to this topic. Subscribe an email address to receive notifications:
+
+```bash
+# Subscribe email to SNS topic
+TOPIC_ARN=$(aws sns list-topics --region us-east-1 \
+  --query "Topics[?contains(TopicArn,'urbanmove-prod-alerts')].TopicArn" \
+  --output text)
+
+aws sns subscribe \
+  --topic-arn $TOPIC_ARN \
+  --protocol email \
+  --notification-endpoint your@email.com \
+  --region us-east-1
+
+# Confirm subscription by clicking link in email
+```
+
+---
+
+## Local Monitoring
+
+When running with `docker-compose up -d`, Prometheus and Grafana are available:
+
+### Prometheus (`:9090`)
+
+Scrape config in `config/prometheus/prometheus.yml`:
+
+```yaml
+scrape_configs:
+  - job_name: kafka
+    static_configs:
+      - targets: ['kafka:9308']    # JMX exporter
+  - job_name: flink
+    static_configs:
+      - targets: ['flink-jobmanager:9249']
+```
+
+### Grafana (`:3000`)
+
+Default credentials: `admin` / `urbanmove_grafana` (from `.env`)
+
+Pre-provisioned datasources (auto-loaded from `config/grafana/provisioning/`):
+- Prometheus datasource
+
+Pre-provisioned dashboards (auto-loaded):
+- UrbanMove Overview
+
+---
+
+## Key Diagnostic Commands
+
+```bash
+# ─── Service status ──────────────────────────────────────────────────────────
+aws ecs describe-services \
+  --cluster urbanmove-prod-cluster \
+  --services urbanmove-prod-kafka urbanmove-prod-api urbanmove-prod-simulator \
+             urbanmove-prod-alerts-processor urbanmove-prod-kafka-connect \
+             urbanmove-prod-flink-jm urbanmove-prod-flink-tm \
+  --region us-east-1 \
+  --query "services[*].{name:serviceName,running:runningCount,desired:desiredCount}" \
+  --output table
+
+# ─── API validation ──────────────────────────────────────────────────────────
+ALB="urbanmove-prod-alb-1546679543.us-east-1.elb.amazonaws.com"
+curl -s http://$ALB/health       | python3 -m json.tool
+curl -s http://$ALB/stats/overview | python3 -m json.tool
+curl -s "http://$ALB/fleet/live?limit=3" | python3 -m json.tool
+curl -s "http://$ALB/alerts/recent?limit=3" | python3 -m json.tool
+
+# ─── RDS ────────────────────────────────────────────────────────────────────
+aws rds describe-db-instances \
+  --db-instance-identifier urbanmove-prod-postgres \
+  --region us-east-1 \
+  --query "DBInstances[0].{status:DBInstanceStatus,storage:AllocatedStorage}"
+
+# ─── Redis ──────────────────────────────────────────────────────────────────
+aws elasticache describe-replication-groups \
+  --replication-group-id urbanmove-prod-redis \
+  --region us-east-1 \
+  --query "ReplicationGroups[0].Status"
+
+# ─── Alarms ─────────────────────────────────────────────────────────────────
+aws cloudwatch describe-alarms \
+  --alarm-name-prefix urbanmove-prod \
+  --region us-east-1 \
+  --query "MetricAlarms[*].{name:AlarmName,state:StateValue}" \
+  --output table
+
+# ─── ECR image push dates ────────────────────────────────────────────────────
+for repo in api simulator alerts-processor kafka-connect kafka-broker flink; do
+  echo -n "$repo: "
+  aws ecr describe-images \
+    --repository-name urbanmove-prod/$repo --region us-east-1 \
+    --query "sort_by(imageDetails, &imagePushedAt)[-1].imagePushedAt" \
+    --output text
+done
+```
+
+## Table of Contents
+
 - [Overview](#overview)
 - [CloudWatch Log Groups](#cloudwatch-log-groups)
 - [CloudWatch Dashboard](#cloudwatch-dashboard)

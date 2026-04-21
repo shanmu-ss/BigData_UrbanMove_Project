@@ -4,6 +4,390 @@
 
 ---
 
+## Table of Contents
+
+- [Base URL](#base-url)
+- [GET /health](#get-health)
+- [GET /stats/overview](#get-statsoverview)
+- [GET /fleet/live](#get-fleetlive)
+- [GET /fleet/vehicle/{id}](#get-fleetvehicleid)
+- [GET /fleet/history/{id}](#get-fleethistoryid)
+- [GET /congestion/hotspots](#get-congestionhotspots)
+- [GET /congestion/segment/{id}](#get-congestionsegmentid)
+- [GET /alerts/recent](#get-alertsrecent)
+- [GET /alerts/summary](#get-alertssummary)
+- [POST /route/recommend](#post-routerecommend)
+- [Error Responses](#error-responses)
+
+---
+
+## Base URL
+
+```
+Production (AWS): http://urbanmove-prod-alb-1546679543.us-east-1.elb.amazonaws.com
+Local:            http://localhost:8000
+OpenAPI docs:     http://localhost:8000/docs   (Swagger UI)
+```
+
+---
+
+## GET /health
+
+Health check. Used by ALB to determine target health. Returns `503` if either dependency is unavailable.
+
+**Response:**
+```json
+{
+  "status": "ok",
+  "checks": {
+    "postgres": "ok",
+    "redis":    "ok"
+  }
+}
+```
+
+**ALB Health Check configuration:**
+- Interval: 30s
+- Timeout: 5s
+- Healthy threshold: 2 consecutive 200s
+- Unhealthy threshold: 3 consecutive non-200s
+
+```bash
+curl http://$ALB/health
+```
+
+---
+
+## GET /stats/overview
+
+Aggregated platform metrics. Combines PostgreSQL counts and Redis key count.
+
+**Response:**
+```json
+{
+  "total_events":     57085,
+  "total_snapshots":  0,
+  "active_vehicles":  50,
+  "alerts_last_hour": 24,
+  "hotspots":         3,
+  "live_cache_size":  50
+}
+```
+
+| Field | Source | Description |
+|---|---|---|
+| `total_events` | PostgreSQL `COUNT(*) FROM vehicle_events` | All ingested telemetry |
+| `total_snapshots` | PostgreSQL `COUNT(*) FROM congestion_snapshots` | Flink window outputs |
+| `active_vehicles` | PostgreSQL `COUNT(DISTINCT vehicle_id)` where `timestamp > NOW()-5min` | Vehicles active last 5 min |
+| `alerts_last_hour` | PostgreSQL `COUNT(*) FROM alerts` where `created_at > NOW()-1h` | Recent anomalies |
+| `hotspots` | PostgreSQL `COUNT(*) FROM vw_congestion_hotspots` | Segments with avg_score > 0.5 |
+| `live_cache_size` | Redis `KEYS fleet:live:*` | Live vehicles in cache |
+
+```bash
+curl http://$ALB/stats/overview
+```
+
+---
+
+## GET /fleet/live
+
+Returns all vehicles currently in the Redis live cache (last 5 minutes of activity).
+
+**Query Parameters:**
+
+| Parameter | Type | Default | Max | Description |
+|---|---|---|---|---|
+| `limit` | int | 100 | 500 | Maximum vehicles to return |
+
+**Response:**
+```json
+{
+  "count": 50,
+  "vehicles": [
+    {
+      "vehicle_id":      "VH-0023",
+      "latitude":        40.7392,
+      "longitude":       -73.9876,
+      "speed_kmh":       47.3,
+      "status":          "active",
+      "road_segment_id": "SEG-0047",
+      "battery_level":   72.4,
+      "timestamp":       "2026-04-21T14:22:31+00:00"
+    }
+  ]
+}
+```
+
+**Status values:** `active`, `idle`, `stopped`, `maintenance`
+
+```bash
+curl "http://$ALB/fleet/live?limit=10"
+```
+
+---
+
+## GET /fleet/vehicle/{id}
+
+Returns the latest state of a single vehicle from Redis. Returns `404` if the vehicle has not transmitted in the last 5 minutes.
+
+**Path parameter:** `vehicle_id` — e.g. `VH-0023`
+
+**Response:** Same structure as a single vehicle in `/fleet/live`
+
+**404 response:**
+```json
+{"detail": "Vehicle VH-9999 not in live cache"}
+```
+
+```bash
+curl http://$ALB/fleet/vehicle/VH-0023
+```
+
+---
+
+## GET /fleet/history/{id}
+
+Returns historical telemetry events for a vehicle from PostgreSQL.
+
+**Path parameter:** `vehicle_id`
+
+**Query Parameters:**
+
+| Parameter | Default | Max | Description |
+|---|---|---|---|
+| `limit` | 50 | 500 | Number of events to return |
+
+**Response:**
+```json
+{
+  "vehicle_id": "VH-0023",
+  "count": 50,
+  "events": [
+    {
+      "vehicle_id":      "VH-0023",
+      "timestamp":       "2026-04-21T14:22:31+00:00",
+      "latitude":        40.7392,
+      "longitude":       -73.9876,
+      "speed_kmh":       47.3,
+      "road_segment_id": "SEG-0047",
+      "status":          "active",
+      "battery_level":   72.4,
+      "engine_temp_c":   88.1
+    }
+  ]
+}
+```
+
+Events are ordered `timestamp DESC` (most recent first).
+
+```bash
+curl "http://$ALB/fleet/history/VH-0023?limit=10"
+```
+
+---
+
+## GET /congestion/hotspots
+
+Returns road segments with high congestion (average score > 0.5 in the last 30 minutes). Uses the `vw_congestion_hotspots` PostgreSQL view.
+
+**Response:**
+```json
+{
+  "count": 3,
+  "hotspots": [
+    {
+      "segment_id":    "SEG-0047",
+      "avg_score":     0.82,
+      "max_score":     0.95,
+      "sample_count":  12,
+      "last_seen":     "2026-04-21T14:20:00+00:00"
+    }
+  ]
+}
+```
+
+| Field | Description |
+|---|---|
+| `avg_score` | Average congestion 0.0 (free flow) to 1.0 (gridlock) |
+| `max_score` | Peak congestion in the window |
+| `sample_count` | Number of Flink window outputs |
+| `last_seen` | Timestamp of most recent snapshot |
+
+```bash
+curl http://$ALB/congestion/hotspots
+```
+
+---
+
+## GET /congestion/segment/{id}
+
+Returns congestion history for a specific road segment.
+
+**Path parameter:** `segment_id` — e.g. `SEG-0047`
+
+**Query Parameters:**
+
+| Parameter | Default | Max | Description |
+|---|---|---|---|
+| `limit` | 100 | 500 | Number of snapshots |
+
+**Response:**
+```json
+{
+  "segment_id": "SEG-0047",
+  "count": 15,
+  "snapshots": [
+    {
+      "segment_id":       "SEG-0047",
+      "timestamp":        "2026-04-21T14:22:00+00:00",
+      "congestion_score": 0.73,
+      "average_speed_kmh": 16.2,
+      "vehicle_count":    8,
+      "incident_detected": false
+    }
+  ]
+}
+```
+
+```bash
+curl "http://$ALB/congestion/segment/SEG-0047?limit=5"
+```
+
+---
+
+## GET /alerts/recent
+
+Returns the most recent anomaly alerts from PostgreSQL.
+
+**Query Parameters:**
+
+| Parameter | Default | Options | Description |
+|---|---|---|---|
+| `limit` | 50 | 1–500 | Number of alerts |
+| `severity` | — | `info`, `warning`, `critical` | Filter by severity |
+
+**Response:**
+```json
+{
+  "count": 5,
+  "alerts": [
+    {
+      "id":          "6527e1d8-5e4d-4ed9-bc95-4f5138b62586",
+      "alert_type":  "speeding",
+      "severity":    "warning",
+      "segment_id":  "SEG-0015",
+      "vehicle_id":  "VH-0030",
+      "message":     "Vehicle VH-0030 speeding at 85.6 km/h on SEG-0015",
+      "resolved":    false,
+      "created_at":  "2026-04-21T09:00:20.462281+00:00"
+    }
+  ]
+}
+```
+
+**Alert types:**
+
+| Type | Severity | Trigger |
+|---|---|---|
+| `speeding` | warning | `speed_kmh > 80` |
+| `overheating` | critical | `engine_temp_c > 100` |
+| `low_battery` | warning | `battery_level < 15%` |
+| `maintenance` | info | `status == "maintenance"` |
+
+```bash
+# All recent alerts
+curl http://$ALB/alerts/recent
+
+# Only critical alerts
+curl "http://$ALB/alerts/recent?severity=critical"
+
+# Last 10 warnings
+curl "http://$ALB/alerts/recent?severity=warning&limit=10"
+```
+
+---
+
+## GET /alerts/summary
+
+Returns alert counts grouped by type and severity for the last hour.
+
+**Response:**
+```json
+{
+  "window": "1h",
+  "groups": [
+    {"alert_type": "speeding",    "severity": "warning",  "count": 142},
+    {"alert_type": "low_battery", "severity": "warning",  "count": 23},
+    {"alert_type": "overheating", "severity": "critical", "count": 4},
+    {"alert_type": "maintenance", "severity": "info",     "count": 2}
+  ]
+}
+```
+
+Groups are ordered by count descending.
+
+```bash
+curl http://$ALB/alerts/summary
+```
+
+---
+
+## POST /route/recommend
+
+Returns a route recommendation that avoids heavily congested road segments. Uses straight-line distance (no routing graph — placeholder for ML integration).
+
+**Query Parameters:**
+
+| Parameter | Type | Description |
+|---|---|---|
+| `origin_lat` | float | Origin latitude |
+| `origin_lon` | float | Origin longitude |
+| `dest_lat` | float | Destination latitude |
+| `dest_lon` | float | Destination longitude |
+
+**Response:**
+```json
+{
+  "origin":   {"lat": 40.7128, "lon": -74.0060},
+  "dest":     {"lat": 40.7580, "lon": -73.9855},
+  "distance_km":            5.72,
+  "estimated_duration_min": 8,
+  "avoid_segments": [
+    {"segment_id": "SEG-0047", "avg_score": 0.82},
+    {"segment_id": "SEG-0123", "avg_score": 0.75}
+  ],
+  "confidence": 0.85
+}
+```
+
+**Duration estimate logic:**
+- `< 5 congested hotspots` → estimated speed 45 km/h
+- `≥ 5 congested hotspots` → estimated speed 35 km/h
+
+```bash
+curl -X POST "http://$ALB/route/recommend?\
+origin_lat=40.7128&origin_lon=-74.0060&\
+dest_lat=40.7580&dest_lon=-73.9855"
+```
+
+---
+
+## Error Responses
+
+All errors follow FastAPI's default format:
+
+```json
+{"detail": "Error description here"}
+```
+
+| Status | Meaning | Example |
+|---|---|---|
+| `200` | Success | Normal response |
+| `404` | Resource not found | Vehicle not in live cache |
+| `422` | Validation error | Invalid query parameter type |
+| `500` | Internal server error | DB connection failed |
+| `503` | Service degraded | `/health` when PG or Redis is down |
+
 ## Overview
 
 **Base URL (AWS):** `http://urbanmove-prod-alb-1546679543.us-east-1.elb.amazonaws.com`

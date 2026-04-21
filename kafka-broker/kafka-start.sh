@@ -83,12 +83,50 @@ until ${KAFKA_HOME}/bin/kafka-topics.sh --bootstrap-server ${CONTAINER_IP}:9092 
 done
 echo "[kafka-start] Broker is ready"
 
-# ── Create topics ─────────────────────────────────────────────
+# ── Extra stabilisation wait ──────────────────────────────────
+# The --list readiness check passes as soon as the listener socket is open,
+# but the KRaft controller may still be finishing its epoch transition.
+# A brief sleep avoids a race where the first CreateTopic request is silently
+# dropped, leaving some topics uncreated.
+sleep 5
+
+# ── Create topics (with per-topic retry) ─────────────────────
 # Now that broker advertises its own IP, kafka-topics.sh connects to
 # CONTAINER_IP:9092 → broker returns metadata with advertised CONTAINER_IP:9092
 # → AdminClient reconnects to CONTAINER_IP:9092 (same host) → succeeds
 # Connect internal topics require cleanup.policy=compact
 COMPACT_TOPICS="_connect-configs _connect-offsets _connect-status"
+
+create_topic() {
+    local TNAME="$1" TPARTS="$2" TREP="$3" EXTRA_CONFIG="$4"
+    local MAX_RETRIES=8 ATTEMPT=0
+    while true; do
+        # Issue the create command (--if-not-exists avoids error if it already exists)
+        ${KAFKA_HOME}/bin/kafka-topics.sh \
+            --bootstrap-server ${CONTAINER_IP}:9092 \
+            --create --if-not-exists \
+            --topic "${TNAME}" \
+            --partitions "${TPARTS}" \
+            --replication-factor "${TREP}" \
+            ${EXTRA_CONFIG} 2>&1 || true
+
+        # Verify the topic actually exists (exit code 0 on success)
+        if ${KAFKA_HOME}/bin/kafka-topics.sh \
+                --bootstrap-server ${CONTAINER_IP}:9092 \
+                --describe --topic "${TNAME}" >/dev/null 2>&1; then
+            echo "[kafka-start] Topic ${TNAME} verified OK"
+            return 0
+        fi
+
+        ATTEMPT=$((ATTEMPT+1))
+        if [ $ATTEMPT -ge $MAX_RETRIES ]; then
+            echo "[kafka-start] ERROR: Topic ${TNAME} not found after ${MAX_RETRIES} attempts — giving up"
+            return 1
+        fi
+        echo "[kafka-start] Topic ${TNAME} not yet visible, retrying in 3s (attempt ${ATTEMPT}/${MAX_RETRIES})..."
+        sleep 3
+    done
+}
 
 if [ -n "${CREATE_TOPICS}" ]; then
     echo "[kafka-start] Creating topics: ${CREATE_TOPICS}"
@@ -107,13 +145,7 @@ if [ -n "${CREATE_TOPICS}" ]; then
             fi
         done
         echo "[kafka-start]  Creating: ${TNAME} (partitions=${TPARTS}, replication=${TREP}) ${EXTRA_CONFIG}"
-        ${KAFKA_HOME}/bin/kafka-topics.sh \
-            --bootstrap-server ${CONTAINER_IP}:9092 \
-            --create --if-not-exists \
-            --topic "${TNAME}" \
-            --partitions "${TPARTS}" \
-            --replication-factor "${TREP}" \
-            ${EXTRA_CONFIG} 2>&1 || true
+        create_topic "${TNAME}" "${TPARTS}" "${TREP}" "${EXTRA_CONFIG}" || true
     done
     echo "[kafka-start] Topics created:"
     ${KAFKA_HOME}/bin/kafka-topics.sh --bootstrap-server ${CONTAINER_IP}:9092 --list

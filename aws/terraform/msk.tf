@@ -67,7 +67,7 @@ resource "aws_ecs_task_definition" "kafka" {
       { name = "KAFKA_LOG_RETENTION_HOURS",               value = "72" },
       { name = "KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR",  value = "1" },
       { name = "KAFKA_CREATE_TOPICS",
-        value = "urbanmove.vehicle.telemetry:3:1,urbanmove.alerts:3:1,urbanmove.congestion:3:1,_connect-configs:1:1,_connect-offsets:25:1,_connect-status:5:1" }
+        value = "urbanmove.vehicle.telemetry:3:1,urbanmove.alerts:3:1,urbanmove.traffic.events:3:1,urbanmove.congestion:3:1,_connect-configs:1:1,_connect-offsets:25:1,_connect-status:5:1" }
     ]
     logConfiguration = {
       logDriver = "awslogs"
