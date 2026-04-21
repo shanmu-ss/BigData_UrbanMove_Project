@@ -170,12 +170,15 @@ resource "aws_ecs_task_definition" "api" {
     essential = true
     portMappings = [{ containerPort = 8000, protocol = "tcp" }]
     environment = [
-      { name = "POSTGRES_HOST", value = aws_db_instance.postgres.address },
-      { name = "POSTGRES_PORT", value = "5432" },
-      { name = "POSTGRES_USER", value = var.db_username },
-      { name = "POSTGRES_DB",   value = var.db_name },
-      { name = "REDIS_HOST",    value = aws_elasticache_replication_group.redis.primary_endpoint_address },
-      { name = "REDIS_PORT",    value = "6379" }
+      { name = "POSTGRES_HOST",          value = aws_db_instance.postgres.address },
+      { name = "POSTGRES_PORT",          value = "5432" },
+      { name = "POSTGRES_USER",          value = var.db_username },
+      { name = "POSTGRES_DB",            value = var.db_name },
+      { name = "REDIS_HOST",             value = aws_elasticache_replication_group.redis.primary_endpoint_address },
+      { name = "REDIS_PORT",             value = "6379" },
+      { name = "COGNITO_REGION",         value = var.aws_region },
+      { name = "COGNITO_USER_POOL_ID",   value = aws_cognito_user_pool.urbanmove.id },
+      { name = "COGNITO_APP_CLIENT_ID",  value = aws_cognito_user_pool_client.api.id }
     ]
     secrets = [
       { name = "POSTGRES_PASSWORD", valueFrom = "${aws_secretsmanager_secret.db.arn}:password::" }

@@ -3,35 +3,55 @@ UrbanMove — REST API (Phase 2)
 
 FastAPI service exposing PostgreSQL and Redis data via HTTP.
 Auto-initialises the database schema on first startup.
+
+Authentication: AWS Cognito JWT (Bearer token)
+  - Public endpoints: /health, /fleet/live, /congestion/hotspots
+  - passenger+:       /fleet/vehicle/{id}, /route/recommend
+  - driver+:          /fleet/history/{id}
+  - operator+:        /congestion/segment/{id}, /stats/overview,
+                      /alerts/recent, /alerts/summary
 """
 import json
 import logging
 import os
 import time
 from contextlib import contextmanager
-from fastapi import FastAPI, HTTPException, Query
+
+from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.responses import JSONResponse
 import psycopg2
 import psycopg2.extras
 import redis
 
+from auth import get_current_user, require_role, _get_jwks, AUTH_DISABLED
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("urbanmove.api")
 
-DB_HOST         = os.getenv("POSTGRES_HOST", "postgres")
-DB_PORT         = int(os.getenv("POSTGRES_PORT", "5432"))
-DB_USER         = os.getenv("POSTGRES_USER", "urbanmove")
-DB_PASS         = os.getenv("POSTGRES_PASSWORD", "urbanmove")
-DB_NAME         = os.getenv("POSTGRES_DB", "urbanmove_db")
-REDIS_HOST      = os.getenv("REDIS_HOST", "redis")
-REDIS_PORT      = int(os.getenv("REDIS_PORT", "6379"))
-REDIS_PASSWORD  = os.getenv("REDIS_PASSWORD") or None  # None = no auth (VPC-secured Redis)
+DB_HOST        = os.getenv("POSTGRES_HOST", "postgres")
+DB_PORT        = int(os.getenv("POSTGRES_PORT", "5432"))
+DB_USER        = os.getenv("POSTGRES_USER", "urbanmove")
+DB_PASS        = os.getenv("POSTGRES_PASSWORD", "urbanmove")
+DB_NAME        = os.getenv("POSTGRES_DB", "urbanmove_db")
+REDIS_HOST     = os.getenv("REDIS_HOST", "redis")
+REDIS_PORT     = int(os.getenv("REDIS_PORT", "6379"))
+REDIS_PASSWORD = os.getenv("REDIS_PASSWORD") or None
 
 INIT_SQL_PATH = os.path.join(os.path.dirname(__file__), "init_db.sql")
 
-app = FastAPI(title="UrbanMove API", version="1.0",
-              description="Smart Mobility Platform - Phase 2")
+app = FastAPI(
+    title="UrbanMove API",
+    version="2.0",
+    description=(
+        "Smart Mobility Platform — Real-time fleet, congestion, and alerts API.\n\n"
+        "**Authentication:** Obtain a JWT from AWS Cognito and pass it as:\n"
+        "`Authorization: Bearer <token>`\n\n"
+        "**Roles:** passenger → driver → operator → admin"
+    ),
+)
 
+
+# ── Startup ───────────────────────────────────────────────────────────────────
 
 def _init_db_with_retry(max_retries: int = 10, delay: int = 5):
     """Run init SQL on startup; retry until RDS is reachable."""
@@ -41,9 +61,10 @@ def _init_db_with_retry(max_retries: int = 10, delay: int = 5):
     sql = open(INIT_SQL_PATH).read()
     for attempt in range(1, max_retries + 1):
         try:
-            conn = psycopg2.connect(host=DB_HOST, port=DB_PORT, user=DB_USER,
-                                    password=DB_PASS, dbname=DB_NAME,
-                                    connect_timeout=10)
+            conn = psycopg2.connect(
+                host=DB_HOST, port=DB_PORT, user=DB_USER,
+                password=DB_PASS, dbname=DB_NAME, connect_timeout=10,
+            )
             conn.autocommit = True
             with conn.cursor() as cur:
                 cur.execute(sql)
@@ -60,12 +81,22 @@ def _init_db_with_retry(max_retries: int = 10, delay: int = 5):
 @app.on_event("startup")
 def startup_event():
     _init_db_with_retry()
+    # Pre-warm the JWKS cache so the first authenticated request is fast
+    if not AUTH_DISABLED:
+        _get_jwks()
+        logger.info("Cognito JWKS pre-loaded")
+    else:
+        logger.warning("API_AUTH_DISABLED=true — authentication is OFF (dev mode)")
 
+
+# ── DB / Cache helpers ────────────────────────────────────────────────────────
 
 @contextmanager
 def pg_conn():
-    conn = psycopg2.connect(host=DB_HOST, port=DB_PORT, user=DB_USER,
-                            password=DB_PASS, dbname=DB_NAME)
+    conn = psycopg2.connect(
+        host=DB_HOST, port=DB_PORT, user=DB_USER,
+        password=DB_PASS, dbname=DB_NAME,
+    )
     try:
         yield conn
     finally:
@@ -73,8 +104,10 @@ def pg_conn():
 
 
 def rds() -> redis.Redis:
-    return redis.Redis(host=REDIS_HOST, port=REDIS_PORT,
-                       password=REDIS_PASSWORD, decode_responses=True)
+    return redis.Redis(
+        host=REDIS_HOST, port=REDIS_PORT,
+        password=REDIS_PASSWORD, decode_responses=True,
+    )
 
 
 def to_serialisable(value):
@@ -92,8 +125,13 @@ def rows_to_dicts(rows):
     return [{k: to_serialisable(v) for k, v in dict(r).items()} for r in rows]
 
 
-# ── Health ───────────────────────────────────────────────────────────────────
-@app.get("/health")
+# ── Health — PUBLIC ───────────────────────────────────────────────────────────
+@app.get(
+    "/health",
+    summary="Health check",
+    description="Public. Returns PostgreSQL and Redis connectivity status.",
+    tags=["System"],
+)
 def health():
     checks = {}
     try:
@@ -108,13 +146,18 @@ def health():
     except Exception as e:
         checks["redis"] = f"fail: {e}"
     status = "ok" if all(v == "ok" for v in checks.values()) else "degraded"
-    code = 200 if status == "ok" else 503
-    return JSONResponse({"status": status, "checks": checks}, status_code=code)
+    return JSONResponse({"status": status, "checks": checks},
+                        status_code=200 if status == "ok" else 503)
 
 
-# ── Stats ────────────────────────────────────────────────────────────────────
-@app.get("/stats/overview")
-def stats_overview():
+# ── Stats — operator+ ─────────────────────────────────────────────────────────
+@app.get(
+    "/stats/overview",
+    summary="Platform overview metrics",
+    description="Requires **operator** role or above.",
+    tags=["Stats"],
+)
+def stats_overview(user=Depends(require_role("operator"))):
     with pg_conn() as c:
         cur = c.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
         cur.execute("SELECT COUNT(*) AS total_events FROM vehicle_events")
@@ -138,11 +181,17 @@ def stats_overview():
     return {
         **{k: to_serialisable(v) for k, v in {**ev, **sn, **av, **al, **hs}.items()},
         "live_cache_size": live_keys,
+        "requested_by": user.get("email", user.get("sub")),
     }
 
 
-# ── Fleet ────────────────────────────────────────────────────────────────────
-@app.get("/fleet/live")
+# ── Fleet — mixed access ──────────────────────────────────────────────────────
+@app.get(
+    "/fleet/live",
+    summary="All live vehicles",
+    description="**Public.** Returns all vehicles currently in the Redis live cache.",
+    tags=["Fleet"],
+)
 def fleet_live(limit: int = Query(100, ge=1, le=500)):
     r = rds()
     keys = r.keys("fleet:live:*")[:limit]
@@ -154,16 +203,30 @@ def fleet_live(limit: int = Query(100, ge=1, le=500)):
     return {"count": len(vehicles), "vehicles": vehicles}
 
 
-@app.get("/fleet/vehicle/{vehicle_id}")
-def vehicle_detail(vehicle_id: str):
+@app.get(
+    "/fleet/vehicle/{vehicle_id}",
+    summary="Single vehicle live state",
+    description="Requires **passenger** role or above.",
+    tags=["Fleet"],
+)
+def vehicle_detail(vehicle_id: str, user=Depends(require_role("passenger"))):
     data = rds().get(f"fleet:live:{vehicle_id}")
     if not data:
         raise HTTPException(404, f"Vehicle {vehicle_id} not in live cache")
     return json.loads(data)
 
 
-@app.get("/fleet/history/{vehicle_id}")
-def vehicle_history(vehicle_id: str, limit: int = Query(50, ge=1, le=500)):
+@app.get(
+    "/fleet/history/{vehicle_id}",
+    summary="Vehicle telemetry history",
+    description="Requires **driver** role or above.",
+    tags=["Fleet"],
+)
+def vehicle_history(
+    vehicle_id: str,
+    limit: int = Query(50, ge=1, le=500),
+    user=Depends(require_role("driver")),
+):
     with pg_conn() as c:
         cur = c.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
         cur.execute("""
@@ -178,8 +241,13 @@ def vehicle_history(vehicle_id: str, limit: int = Query(50, ge=1, le=500)):
     return {"vehicle_id": vehicle_id, "count": len(rows), "events": rows_to_dicts(rows)}
 
 
-# ── Congestion ───────────────────────────────────────────────────────────────
-@app.get("/congestion/hotspots")
+# ── Congestion — mixed access ─────────────────────────────────────────────────
+@app.get(
+    "/congestion/hotspots",
+    summary="High-congestion road segments",
+    description="**Public.** Returns segments with avg congestion score > 0.5.",
+    tags=["Congestion"],
+)
 def congestion_hotspots():
     with pg_conn() as c:
         cur = c.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
@@ -188,8 +256,17 @@ def congestion_hotspots():
     return {"count": len(rows), "hotspots": rows_to_dicts(rows)}
 
 
-@app.get("/congestion/segment/{segment_id}")
-def congestion_segment(segment_id: str, limit: int = Query(100, ge=1, le=500)):
+@app.get(
+    "/congestion/segment/{segment_id}",
+    summary="Congestion timeline for a segment",
+    description="Requires **operator** role or above.",
+    tags=["Congestion"],
+)
+def congestion_segment(
+    segment_id: str,
+    limit: int = Query(100, ge=1, le=500),
+    user=Depends(require_role("operator")),
+):
     with pg_conn() as c:
         cur = c.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
         cur.execute("""
@@ -204,10 +281,18 @@ def congestion_segment(segment_id: str, limit: int = Query(100, ge=1, le=500)):
     return {"segment_id": segment_id, "count": len(rows), "snapshots": rows_to_dicts(rows)}
 
 
-# ── Alerts ───────────────────────────────────────────────────────────────────
-@app.get("/alerts/recent")
-def alerts_recent(limit: int = Query(50, ge=1, le=500),
-                  severity: str = Query(None, regex="^(info|warning|critical)$")):
+# ── Alerts — operator+ ────────────────────────────────────────────────────────
+@app.get(
+    "/alerts/recent",
+    summary="Recent unresolved alerts",
+    description="Requires **operator** role or above.",
+    tags=["Alerts"],
+)
+def alerts_recent(
+    limit: int = Query(50, ge=1, le=500),
+    severity: str = Query(None, pattern="^(info|warning|critical)$"),
+    user=Depends(require_role("operator")),
+):
     sql = """
         SELECT id, alert_type, severity, segment_id, vehicle_id,
                message, resolved, created_at
@@ -226,8 +311,13 @@ def alerts_recent(limit: int = Query(50, ge=1, le=500),
     return {"count": len(rows), "alerts": rows_to_dicts(rows)}
 
 
-@app.get("/alerts/summary")
-def alerts_summary():
+@app.get(
+    "/alerts/summary",
+    summary="Alert type/severity breakdown (last hour)",
+    description="Requires **operator** role or above.",
+    tags=["Alerts"],
+)
+def alerts_summary(user=Depends(require_role("operator"))):
     with pg_conn() as c:
         cur = c.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
         cur.execute("""
@@ -241,13 +331,29 @@ def alerts_summary():
     return {"window": "1h", "groups": rows_to_dicts(rows)}
 
 
-# ── Recommendations ──────────────────────────────────────────────────────────
-@app.post("/route/recommend")
-def route_recommend(origin_lat: float, origin_lon: float,
-                    dest_lat: float, dest_lon: float):
-    """Simple route recommendation — avoids segments with congestion > 0.7."""
+# ── Route Recommendation — passenger+ ────────────────────────────────────────
+@app.post(
+    "/route/recommend",
+    summary="Intelligent route recommendation",
+    description=(
+        "Requires **passenger** role or above.\n\n"
+        "Returns estimated route duration and segments to avoid based on "
+        "live congestion data."
+    ),
+    tags=["Routing"],
+)
+def route_recommend(
+    origin_lat: float,
+    origin_lon: float,
+    dest_lat: float,
+    dest_lon: float,
+    user=Depends(require_role("passenger")),
+):
     import math
-    dist_km = math.sqrt((dest_lat - origin_lat) ** 2 + (dest_lon - origin_lon) ** 2) * 111.0
+    dist_km = math.sqrt(
+        (dest_lat - origin_lat) ** 2 + (dest_lon - origin_lon) ** 2
+    ) * 111.0
+
     with pg_conn() as c:
         cur = c.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
         cur.execute("""
@@ -256,13 +362,16 @@ def route_recommend(origin_lat: float, origin_lon: float,
             WHERE avg_score > 0.7 LIMIT 10
         """)
         avoid = cur.fetchall()
+
     estimated_speed_kmh = 35.0 if len(avoid) > 5 else 45.0
     est_min = max(1, int((dist_km / estimated_speed_kmh) * 60))
+
     return {
-        "origin":   {"lat": origin_lat, "lon": origin_lon},
-        "dest":     {"lat": dest_lat, "lon": dest_lon},
+        "origin":                {"lat": origin_lat, "lon": origin_lon},
+        "dest":                  {"lat": dest_lat,   "lon": dest_lon},
         "distance_km":           round(dist_km, 2),
         "estimated_duration_min": est_min,
         "avoid_segments":        rows_to_dicts(avoid),
         "confidence":            0.85,
+        "requested_by":          user.get("email", user.get("sub")),
     }

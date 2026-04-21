@@ -166,6 +166,34 @@ output "ecr_login_command" {
   value       = "aws ecr get-login-password --region ${var.aws_region} | docker login --username AWS --password-stdin ${local.account_id}.dkr.ecr.${var.aws_region}.amazonaws.com"
 }
 
+# ── Cognito ───────────────────────────────────────────────────────────────────
+output "cognito_user_pool_id" {
+  description = "Cognito User Pool ID"
+  value       = aws_cognito_user_pool.urbanmove.id
+}
+
+output "cognito_app_client_id" {
+  description = "Cognito App Client ID (use in login requests)"
+  value       = aws_cognito_user_pool_client.api.id
+}
+
+output "cognito_identity_pool_id" {
+  description = "Cognito Identity Pool ID"
+  value       = aws_cognito_identity_pool.urbanmove.id
+}
+
+output "cognito_login_command" {
+  description = "AWS CLI command to get a JWT token (replace values)"
+  value       = <<-EOT
+    aws cognito-idp initiate-auth \
+      --auth-flow USER_PASSWORD_AUTH \
+      --client-id ${aws_cognito_user_pool_client.api.id} \
+      --auth-parameters USERNAME=admin@urbanmove.com,PASSWORD=YourPassword1 \
+      --region ${var.aws_region} \
+      --query 'AuthenticationResult.IdToken' --output text
+  EOT
+}
+
 output "ecs_exec_command_api" {
   description = "Command to exec into a running API container"
   value       = "aws ecs execute-command --cluster ${aws_ecs_cluster.main.name} --task <TASK_ID> --container api --interactive --command /bin/sh"

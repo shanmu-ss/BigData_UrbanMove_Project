@@ -1,6 +1,128 @@
 # ============================================================
 #  IAM — ECS task execution + task roles
+#        + Cognito Identity Pool IAM roles (one per user group)
 # ============================================================
+
+# ── Shared trust policy for Cognito Identity Pool ─────────────────────────────
+data "aws_iam_policy_document" "cognito_assume" {
+  statement {
+    actions = ["sts:AssumeRoleWithWebIdentity"]
+    principals {
+      type        = "Federated"
+      identifiers = ["cognito-identity.amazonaws.com"]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "cognito-identity.amazonaws.com:aud"
+      values   = [aws_cognito_identity_pool.urbanmove.id]
+    }
+    condition {
+      test     = "ForAnyValue:StringLike"
+      variable = "cognito-identity.amazonaws.com:amr"
+      values   = ["authenticated"]
+    }
+  }
+}
+
+# ── Admin Role — full API access ──────────────────────────────────────────────
+resource "aws_iam_role" "cognito_admin" {
+  name               = "${local.name_prefix}-cognito-admin"
+  assume_role_policy = data.aws_iam_policy_document.cognito_assume.json
+  tags               = { Name = "${local.name_prefix}-cognito-admin" }
+}
+
+resource "aws_iam_role_policy" "cognito_admin" {
+  name = "urbanmove-admin-policy"
+  role = aws_iam_role.cognito_admin.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow"
+      Action   = ["execute-api:Invoke"]
+      Resource = "arn:aws:execute-api:${var.aws_region}:${local.account_id}:*/*/*"
+    }]
+  })
+}
+
+# ── Operator Role — fleet, alerts, congestion, stats ─────────────────────────
+resource "aws_iam_role" "cognito_operator" {
+  name               = "${local.name_prefix}-cognito-operator"
+  assume_role_policy = data.aws_iam_policy_document.cognito_assume.json
+  tags               = { Name = "${local.name_prefix}-cognito-operator" }
+}
+
+resource "aws_iam_role_policy" "cognito_operator" {
+  name = "urbanmove-operator-policy"
+  role = aws_iam_role.cognito_operator.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect = "Allow"
+      Action = ["execute-api:Invoke"]
+      Resource = [
+        "arn:aws:execute-api:${var.aws_region}:${local.account_id}:*/*/GET/health",
+        "arn:aws:execute-api:${var.aws_region}:${local.account_id}:*/*/GET/fleet/*",
+        "arn:aws:execute-api:${var.aws_region}:${local.account_id}:*/*/GET/stats/*",
+        "arn:aws:execute-api:${var.aws_region}:${local.account_id}:*/*/GET/alerts/*",
+        "arn:aws:execute-api:${var.aws_region}:${local.account_id}:*/*/GET/congestion/*",
+        "arn:aws:execute-api:${var.aws_region}:${local.account_id}:*/*/POST/route/*"
+      ]
+    }]
+  })
+}
+
+# ── Driver Role — own vehicle + history + route ───────────────────────────────
+resource "aws_iam_role" "cognito_driver" {
+  name               = "${local.name_prefix}-cognito-driver"
+  assume_role_policy = data.aws_iam_policy_document.cognito_assume.json
+  tags               = { Name = "${local.name_prefix}-cognito-driver" }
+}
+
+resource "aws_iam_role_policy" "cognito_driver" {
+  name = "urbanmove-driver-policy"
+  role = aws_iam_role.cognito_driver.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect = "Allow"
+      Action = ["execute-api:Invoke"]
+      Resource = [
+        "arn:aws:execute-api:${var.aws_region}:${local.account_id}:*/*/GET/health",
+        "arn:aws:execute-api:${var.aws_region}:${local.account_id}:*/*/GET/fleet/live",
+        "arn:aws:execute-api:${var.aws_region}:${local.account_id}:*/*/GET/fleet/vehicle/*",
+        "arn:aws:execute-api:${var.aws_region}:${local.account_id}:*/*/GET/fleet/history/*",
+        "arn:aws:execute-api:${var.aws_region}:${local.account_id}:*/*/POST/route/*"
+      ]
+    }]
+  })
+}
+
+# ── Passenger Role — live map + route recommendation ─────────────────────────
+resource "aws_iam_role" "cognito_passenger" {
+  name               = "${local.name_prefix}-cognito-passenger"
+  assume_role_policy = data.aws_iam_policy_document.cognito_assume.json
+  tags               = { Name = "${local.name_prefix}-cognito-passenger" }
+}
+
+resource "aws_iam_role_policy" "cognito_passenger" {
+  name = "urbanmove-passenger-policy"
+  role = aws_iam_role.cognito_passenger.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect = "Allow"
+      Action = ["execute-api:Invoke"]
+      Resource = [
+        "arn:aws:execute-api:${var.aws_region}:${local.account_id}:*/*/GET/health",
+        "arn:aws:execute-api:${var.aws_region}:${local.account_id}:*/*/GET/fleet/live",
+        "arn:aws:execute-api:${var.aws_region}:${local.account_id}:*/*/GET/congestion/hotspots",
+        "arn:aws:execute-api:${var.aws_region}:${local.account_id}:*/*/POST/route/*"
+      ]
+    }]
+  })
+}
+
+
 
 # ── ECS Task Execution Role (pull images, write logs, get secrets) ────────────
 data "aws_iam_policy_document" "ecs_assume" {
