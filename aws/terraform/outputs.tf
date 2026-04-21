@@ -4,8 +4,8 @@
 
 # ── API / ALB ─────────────────────────────────────────────────────────────────
 output "api_endpoint" {
-  description = "Public URL for the UrbanMove REST API"
-  value       = "http://${aws_lb.api.dns_name}"
+  description = "Public HTTPS URL for the UrbanMove REST API (HTTP redirects here)"
+  value       = "https://${aws_lb.api.dns_name}"
 }
 
 output "alb_dns_name" {

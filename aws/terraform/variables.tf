@@ -4,6 +4,20 @@ variable "aws_region" {
   default     = "us-east-1"
 }
 
+variable "domain_name" {
+  description = <<-EOT
+    Domain name for the TLS certificate (Common Name + SAN).
+    No custom domain? Leave the default — a self-signed cert is issued
+    for 'urbanmove-api.local' and imported to ACM. Traffic is still
+    fully encrypted; API clients should disable cert verification or
+    import the PEM from: terraform output -raw api_tls_cert_pem
+    To use a real domain: set this to 'api.yourdomain.com' and replace
+    tls_self_signed_cert with aws_acm_certificate (DNS validation).
+  EOT
+  type    = string
+  default = "urbanmove-api.local"
+}
+
 variable "environment" {
   description = "Environment name (dev / prod)"
   type        = string
