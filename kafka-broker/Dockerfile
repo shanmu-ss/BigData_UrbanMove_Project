@@ -8,7 +8,7 @@ FROM apache/kafka:3.7.1
 USER root
 
 COPY kafka-start.sh /usr/local/bin/kafka-start.sh
-RUN chmod +x /usr/local/bin/kafka-start.sh
+RUN sed -i 's/\r//' /usr/local/bin/kafka-start.sh && chmod +x /usr/local/bin/kafka-start.sh
 
 USER appuser
 

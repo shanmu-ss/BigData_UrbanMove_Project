@@ -31,7 +31,10 @@ CREATE_TOPICS=${KAFKA_CREATE_TOPICS:-}
 # bootstrap without depending on the Service Connect DNS "kafka"
 # which may not be resolvable from within the same container during startup.
 CONTAINER_IP=$(hostname -i 2>/dev/null | awk '{print $1}' || echo "127.0.0.1")
-ADVERTISED="PLAINTEXT://${CONTAINER_IP}:9092"
+# Advertise the ECS Service Connect DNS alias so all intra-cluster clients
+# (kafka-python, Kafka Connect, Flink) can reconnect after bootstrap without
+# hitting the stale Cloud Map name kafka.urbanmove-prod.local
+ADVERTISED="PLAINTEXT://kafka:9092"
 echo "[kafka-start] Container IP: ${CONTAINER_IP}, advertised.listeners: ${ADVERTISED}"
 
 echo "[kafka-start] Generating KRaft server.properties..."
