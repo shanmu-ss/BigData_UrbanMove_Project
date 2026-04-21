@@ -16,7 +16,7 @@ import redis
 KAFKA_BOOTSTRAP = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "kafka:29092")
 REDIS_HOST      = os.getenv("REDIS_HOST", "redis")
 REDIS_PORT      = int(os.getenv("REDIS_PORT", "6379"))
-REDIS_PASSWORD  = os.getenv("REDIS_PASSWORD", "VanakamUrban@666")
+REDIS_PASSWORD  = os.getenv("REDIS_PASSWORD") or None  # None = no auth (VPC-secured Redis)
 
 TELEMETRY_TOPIC = "urbanmove.vehicle.telemetry"
 ALERTS_TOPIC    = "urbanmove.alerts"
