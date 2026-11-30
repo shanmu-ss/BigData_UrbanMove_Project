@@ -1,0 +1,26 @@
+{
+  "name": "jdbc-sink-vehicle-events",
+  "config": {
+    "connector.class": "io.confluent.connect.jdbc.JdbcSinkConnector",
+    "tasks.max": "2",
+    "topics": "urbanmove.vehicle.telemetry",
+    "connection.url": "jdbc:postgresql://postgres:5432/urbanmove_db",
+    "connection.user": "urbanmove",
+    "connection.password": "VanakamUrban@666",
+    "auto.create": "false",
+    "auto.evolve": "false",
+    "insert.mode": "insert",
+    "table.name.format": "vehicle_events",
+    "pk.mode": "none",
+    "fields.whitelist": "vehicle_id,timestamp,latitude,longitude,speed_kmh,heading_degrees,road_segment_id,status,passenger_count,battery_level,engine_temp_c",
+    "key.converter": "org.apache.kafka.connect.storage.StringConverter",
+    "value.converter": "org.apache.kafka.connect.json.JsonConverter",
+    "value.converter.schemas.enable": "true",
+    "errors.tolerance": "all",
+    "errors.log.enable": "true",
+    "errors.log.include.messages": "true",
+    "errors.deadletterqueue.topic.name": "urbanmove.dlq.vehicle-events",
+    "errors.deadletterqueue.topic.replication.factor": "1",
+    "errors.deadletterqueue.context.headers.enable": "true"
+  }
+}

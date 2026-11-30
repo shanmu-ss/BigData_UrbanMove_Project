@@ -1,0 +1,15 @@
+{
+  "connector.class": "io.confluent.connect.jdbc.JdbcSinkConnector",
+  "tasks.max": "1",
+  "topics": "urbanmove.vehicle.telemetry",
+  "connection.url": "jdbc:postgresql://postgres:5432/urbanmove_db",
+  "connection.user": "urbanmove",
+  "connection.password": "VanakamUrban@666",
+  "auto.create": "false",
+  "auto.evolve": "false",
+  "insert.mode": "insert",
+  "table.name.format": "vehicle_events",
+  "pk.mode": "none",
+  "fields.whitelist": "vehicle_id,timestamp,latitude,longitude,speed_kmh,heading_degrees,road_segment_id,status,passenger_count,battery_level,engine_temp_c",
+  "errors.tolerance": "none"
+}

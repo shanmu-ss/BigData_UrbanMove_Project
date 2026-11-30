@@ -1,0 +1,58 @@
+# ============================================================
+#  terraform.tfvars.example
+#  Copy to terraform.tfvars and fill in your values.
+#  Never commit terraform.tfvars to source control!
+# ============================================================
+
+# ── AWS Provider ──────────────────────────────────────────────────────────────
+aws_region  = "us-east-1"
+environment = "prod"   # prod | staging | dev
+
+# ── VPC ───────────────────────────────────────────────────────────────────────
+vpc_cidr = "10.0.0.0/16"
+
+# ── Database ─────────────────────────────────────────────────────────────────
+db_instance_class = "db.t3.medium"
+db_name           = "urbanmove_db"
+db_username       = "urbanmove"
+# db_password is auto-generated via random_password; retrieve from Secrets Manager
+
+# ── Redis ─────────────────────────────────────────────────────────────────────
+redis_node_type = "cache.t3.micro"
+
+# ── MSK / Kafka ──────────────────────────────────────────────────────────────
+msk_broker_instance_type = "kafka.t3.small"
+msk_broker_count         = 2
+msk_broker_storage_gb    = 20
+
+# ── ECS Task Sizes ───────────────────────────────────────────────────────────
+# Simulator + Alerts Processor
+worker_cpu    = 512   # 0.5 vCPU
+worker_memory = 1024  # 1 GB
+
+# FastAPI
+api_cpu    = 1024  # 1 vCPU
+api_memory = 2048  # 2 GB
+
+# Kafka Connect
+connect_cpu    = 1024  # 1 vCPU
+connect_memory = 2048  # 2 GB
+
+# Flink Job Manager
+flink_jm_cpu    = 1024  # 1 vCPU
+flink_jm_memory = 2048  # 2 GB
+
+# Flink Task Manager
+flink_tm_cpu    = 2048  # 2 vCPU
+flink_tm_memory = 4096  # 4 GB
+
+# ── Simulator ─────────────────────────────────────────────────────────────────
+simulator_vehicles        = 50
+simulator_events_per_sec  = 10
+city_lat                  = "40.7128"   # New York City (default)
+city_lon                  = "-74.0060"
+
+# ── Optional: Route53 (uncomment to enable HTTPS with custom domain) ──────────
+# create_dns_record = true
+# hosted_zone_id    = "Z1234567890ABC"
+# api_domain_name   = "api.urbanmove.example.com"

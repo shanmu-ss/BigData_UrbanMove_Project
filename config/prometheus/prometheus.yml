@@ -1,0 +1,25 @@
+global:
+  scrape_interval:     15s
+  evaluation_interval: 15s
+  external_labels:
+    environment: 'local-dev'
+    project:     'urbanmove'
+
+scrape_configs:
+
+  - job_name: 'prometheus'
+    static_configs:
+      - targets: ['localhost:9090']
+
+  # kafka-jmx removed: apache/kafka:3.7.1 does not expose JMX on port 9101 by default
+  # kafka-connect removed: JDBC connector does not expose a Prometheus /metrics endpoint
+
+  - job_name: 'flink-jobmanager'
+    metrics_path: /metrics
+    static_configs:
+      - targets: ['flink-jobmanager:9249']
+
+  - job_name: 'flink-taskmanager'
+    metrics_path: /metrics
+    static_configs:
+      - targets: ['flink-taskmanager:9249']
